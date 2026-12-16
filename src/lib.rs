@@ -24,8 +24,8 @@ use crate::{
     automation::{WorkflowRegistry, migrate_document},
     catalog::{Catalog, CatalogEntry, CatalogKind, WorkflowExplanation},
     cli::{
-        CatalogCommand, CatalogKindArg, Cli, Command, DaemonCommand, OverlayCommand, XremapCommand,
-        XremapSection,
+        CatalogCommand, CatalogKindArg, Cli, Command, DaemonCommand, OverlayCommand,
+        SessionCommand, SessionKindArg, XremapCommand, XremapSection,
     },
     clipboard::Sensitivity,
     config::Config,
@@ -159,6 +159,12 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
             }
             Ok(())
         }
+        Command::Session(args) => {
+            if standalone {
+                anyhow::bail!("--standalone cannot be used with session commands");
+            }
+            run_session(args.command)
+        }
         Command::Xremap(args) => {
             if standalone {
                 anyhow::bail!("--standalone is not meaningful for xremap generation commands");
@@ -213,6 +219,62 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
             }
         }
     }
+}
+
+fn run_session(command: SessionCommand) -> Result<()> {
+    use daemon::{DaemonRequest, DaemonResponse, SessionDirection, SessionInput, SessionKind};
+
+    let request = match command {
+        SessionCommand::Open(args) => DaemonRequest::SessionOpen {
+            kind: match args.kind {
+                SessionKindArg::Snippet => SessionKind::Snippet,
+                SessionKindArg::Palette => SessionKind::Palette,
+            },
+            fields: args.fields,
+            timeout_ms: args.timeout_ms,
+        },
+        SessionCommand::Input(args) => DaemonRequest::SessionInput {
+            id: args.id,
+            seq: args.seq,
+            input: match args.backspace {
+                Some(count) => SessionInput::Backspace { count },
+                None => SessionInput::Text(sources::ValueSource::Stdin.resolve()?),
+            },
+        },
+        SessionCommand::Next(args) => DaemonRequest::SessionNavigate {
+            id: args.id,
+            direction: SessionDirection::Next,
+        },
+        SessionCommand::Previous(args) => DaemonRequest::SessionNavigate {
+            id: args.id,
+            direction: SessionDirection::Previous,
+        },
+        SessionCommand::Commit(args) => DaemonRequest::SessionCommit { id: args.id },
+        SessionCommand::Cancel(args) => DaemonRequest::SessionCancel { id: args.id },
+        SessionCommand::Status => DaemonRequest::SessionStatus,
+    };
+    match daemon::call(request)? {
+        // Successful input, navigation, and commit are quiet, like actions.
+        DaemonResponse::Done => {}
+        DaemonResponse::SessionOpened { id } => println!("{id}"),
+        DaemonResponse::Cancelled(true) => println!("cancelled"),
+        DaemonResponse::Cancelled(false) => println!("no matching session"),
+        DaemonResponse::Session(Some(session)) => println!(
+            "session {} ({}): field {} of {}, last sequence {}, age {} ms",
+            session.id,
+            match session.kind {
+                SessionKind::Snippet => "snippet",
+                SessionKind::Palette => "palette",
+            },
+            session.field + 1,
+            session.fields,
+            session.last_seq,
+            session.age_ms
+        ),
+        DaemonResponse::Session(None) => println!("no active session"),
+        _ => anyhow::bail!("xretyped returned an unexpected session response"),
+    }
+    Ok(())
 }
 
 fn catalog_kind(kind: CatalogKindArg) -> CatalogKind {
@@ -426,6 +488,7 @@ fn command_to_action(command: Command) -> Result<Action> {
         | Command::Doctor
         | Command::Completions(_)
         | Command::Daemon(_)
+        | Command::Session(_)
         | Command::Xremap(_)
         | Command::OverlayHost(_) => {
             anyhow::bail!("command is not a primitive action")

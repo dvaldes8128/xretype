@@ -60,6 +60,8 @@ pub enum Command {
     Completions(CompletionsArgs),
     /// Inspect or reload the persistent service.
     Daemon(DaemonArgs),
+    /// Drive the daemon's single interactive session.
+    Session(SessionArgs),
     /// Generate or inspect the xremap integration.
     Xremap(XremapArgs),
     /// Internal native overlay renderer.
@@ -118,6 +120,74 @@ pub enum CatalogKindArg {
     Snippet,
     Layout,
     Info,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionArgs {
+    #[command(subcommand)]
+    pub command: SessionCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// Open the interactive session and print its ID.
+    Open(SessionOpenArgs),
+    /// Send input to the active field. Text is read from standard input so it
+    /// never appears in process arguments.
+    Input(SessionInputArgs),
+    /// Move to the next field.
+    Next(SessionIdArgs),
+    /// Move to the previous field.
+    Previous(SessionIdArgs),
+    /// Close the session with one protected paste of its text.
+    Commit(SessionIdArgs),
+    /// Discard the session and its text.
+    Cancel(SessionIdArgs),
+    /// Show the active session without revealing its text.
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SessionKindArg {
+    Snippet,
+    Palette,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionOpenArgs {
+    #[arg(long, value_enum, default_value_t = SessionKindArg::Snippet)]
+    pub kind: SessionKindArg,
+
+    /// Number of fields the session buffers.
+    #[arg(long, default_value_t = 1)]
+    pub fields: u32,
+
+    /// Idle lifetime in milliseconds; the daemon applies its default and cap.
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionIdArgs {
+    /// The ID printed by `session open`.
+    #[arg(long)]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionInputArgs {
+    /// The ID printed by `session open`.
+    #[arg(long)]
+    pub id: String,
+
+    /// Sequence number: exactly one past the last accepted input, starting at 1.
+    #[arg(long)]
+    pub seq: u64,
+
+    /// Remove this many trailing characters instead of reading text from
+    /// standard input.
+    #[arg(long, value_name = "COUNT")]
+    pub backspace: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -460,6 +530,19 @@ mod tests {
             panic!("expected migrate command");
         };
         assert!(args.write);
+    }
+
+    #[test]
+    fn session_commands_take_an_id_and_never_text_arguments() {
+        assert!(Cli::try_parse_from(["xretype", "session", "open"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["xretype", "session", "input", "--id", "s1", "--seq", "1"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["xretype", "session", "input", "--id", "s1"]).is_err());
+        assert!(Cli::try_parse_from(["xretype", "session", "commit"]).is_err());
+        assert!(Cli::try_parse_from(["xretype", "session", "cancel", "--id", "s1"]).is_ok());
+        assert!(Cli::try_parse_from(["xretype", "session", "status"]).is_ok());
     }
 
     #[test]

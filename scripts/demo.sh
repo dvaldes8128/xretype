@@ -103,7 +103,7 @@ if [[ ! -S "$socket" ]]; then
 fi
 echo "daemon ready (pid $daemon_pid)"
 
-banner "Structured status over IPC (protocol 2, async jobs)"
+banner "Structured status over IPC (versioned protocol, async jobs)"
 step "$xretype" daemon status
 
 banner "Catalog queries now answered by the live daemon over the socket"

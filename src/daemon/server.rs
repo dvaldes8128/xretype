@@ -18,9 +18,10 @@ use anyhow::{Context, Result, bail};
 use notify::{RecursiveMode, Watcher};
 
 use crate::{
-    actions::Runtime,
+    actions::{Action, Runtime},
     automation::WorkflowRegistry,
     catalog::Catalog,
+    clipboard::Sensitivity,
     config::Config,
     daemon::{
         ipc::{
@@ -28,8 +29,13 @@ use crate::{
             PROTOCOL_VERSION, ResponseEnvelope, read_request, runtime_root, write_response,
         },
         jobs::{CancelToken, JobKind, JobRegistry},
+        session::SessionRegistry,
     },
 };
+
+/// How often an abandoned session is checked for expiry, so its buffered text
+/// is dropped promptly instead of lingering until the next request.
+const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Upper bound on a single off-worker catalog query, after which its result is
 /// discarded. Catalog loads are bounded by local files, but every asynchronous
@@ -49,6 +55,7 @@ struct ConnectionContext {
     config: Arc<Config>,
     status: Arc<Mutex<DaemonStatus>>,
     jobs: Arc<JobRegistry>,
+    sessions: Arc<SessionRegistry>,
     worker: Sender<Job>,
 }
 
@@ -83,6 +90,7 @@ pub fn serve(config: Config) -> Result<()> {
         ..DaemonStatus::default()
     }));
     let jobs = Arc::new(JobRegistry::new());
+    let sessions = Arc::new(SessionRegistry::new());
     let (job_tx, job_rx) = mpsc::channel();
     spawn_worker(
         (*config).clone(),
@@ -90,7 +98,9 @@ pub fn serve(config: Config) -> Result<()> {
         registry,
         job_rx,
         Arc::clone(&status),
+        Arc::clone(&sessions),
     );
+    spawn_session_reaper(Arc::clone(&sessions));
     spawn_watcher(automation_path, job_tx.clone())?;
 
     for stream in listener.incoming() {
@@ -100,6 +110,7 @@ pub fn serve(config: Config) -> Result<()> {
                     config: Arc::clone(&config),
                     status: Arc::clone(&status),
                     jobs: Arc::clone(&jobs),
+                    sessions: Arc::clone(&sessions),
                     worker: job_tx.clone(),
                 };
                 thread::spawn(move || handle_connection(stream, context));
@@ -180,12 +191,23 @@ fn handle_offworker(
                 .clone();
             snapshot.active_overlay = crate::visual::active_overlay_name();
             snapshot.active_jobs = context.jobs.snapshot();
+            snapshot.active_session = context.sessions.summary().map(|session| session.id);
             Ok(DaemonResponse::Status(snapshot))
         }
         DaemonRequest::Cancel { job } => Ok(DaemonResponse::Cancelled(context.jobs.cancel(job))),
         DaemonRequest::Catalog(query) => run_catalog_query(query, context),
+        DaemonRequest::SessionCancel { id } => {
+            Ok(DaemonResponse::Cancelled(context.sessions.cancel(&id)))
+        }
+        DaemonRequest::SessionStatus => Ok(DaemonResponse::Session(context.sessions.summary())),
         // Serialized requests are routed to the worker before reaching here.
-        DaemonRequest::Execute(_) | DaemonRequest::Run { .. } | DaemonRequest::Reload => {
+        DaemonRequest::Execute(_)
+        | DaemonRequest::Run { .. }
+        | DaemonRequest::Reload
+        | DaemonRequest::SessionOpen { .. }
+        | DaemonRequest::SessionInput { .. }
+        | DaemonRequest::SessionNavigate { .. }
+        | DaemonRequest::SessionCommit { .. } => {
             Err("request must run on the serialized worker".to_owned())
         }
     }
@@ -234,6 +256,7 @@ fn spawn_worker(
     initial_registry: WorkflowRegistry,
     jobs: Receiver<Job>,
     status: Arc<Mutex<DaemonStatus>>,
+    sessions: Arc<SessionRegistry>,
 ) {
     thread::spawn(move || {
         let mut runtime = Runtime::new(config);
@@ -268,9 +291,40 @@ fn spawn_worker(
                                 None => Ok(DaemonResponse::Done),
                             }
                         }
+                        DaemonRequest::SessionOpen {
+                            kind,
+                            fields,
+                            timeout_ms,
+                        } => sessions
+                            .open(kind, fields, timeout_ms.map(Duration::from_millis))
+                            .map(|id| DaemonResponse::SessionOpened { id }),
+                        DaemonRequest::SessionInput { id, seq, input } => sessions
+                            .input(&id, seq, input)
+                            .map(|_| DaemonResponse::Done),
+                        DaemonRequest::SessionNavigate { id, direction } => sessions
+                            .navigate(&id, direction)
+                            .map(|_| DaemonResponse::Done),
+                        DaemonRequest::SessionCommit { id } => {
+                            // The session closes before the paste, so its text
+                            // is gone even when the paste fails.
+                            sessions.commit(&id).and_then(|text| {
+                                if text.is_empty() {
+                                    return Ok(DaemonResponse::Done);
+                                }
+                                runtime
+                                    .execute(Action::Paste {
+                                        text,
+                                        sensitivity: Sensitivity::Sensitive,
+                                        overlay_reset: None,
+                                    })
+                                    .map(|_| DaemonResponse::Done)
+                            })
+                        }
                         DaemonRequest::Status
                         | DaemonRequest::Catalog(_)
-                        | DaemonRequest::Cancel { .. } => Err(anyhow::anyhow!(
+                        | DaemonRequest::Cancel { .. }
+                        | DaemonRequest::SessionCancel { .. }
+                        | DaemonRequest::SessionStatus => Err(anyhow::anyhow!(
                             "request must be handled off the serialized worker"
                         )),
                     }
@@ -282,6 +336,15 @@ fn spawn_worker(
                     let _ = response.send(result);
                 }
             }
+        }
+    });
+}
+
+fn spawn_session_reaper(sessions: Arc<SessionRegistry>) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(SESSION_REAP_INTERVAL);
+            sessions.expire();
         }
     });
 }

@@ -190,6 +190,27 @@ When the daemon is not running they read the configured files directly, and
 `--standalone` always forces that local read. Both paths produce identical
 metadata.
 
+## Interactive session
+
+The daemon owns at most one interactive session, driven by low-level commands
+that the palette and the xremap key bridge build on. All of them require
+xretyped and reject `--standalone`.
+
+```bash
+id=$(xretype session open --kind snippet --fields 2 --timeout-ms 30000)
+printf 'text' | xretype session input --id "$id" --seq 1
+xretype session input --id "$id" --seq 2 --backspace 1
+xretype session next --id "$id"
+xretype session status
+xretype session commit --id "$id"   # one protected paste
+xretype session cancel --id "$id"   # discard
+```
+
+Text is read from standard input so it never appears in process arguments.
+`--seq` must be exactly one past the last accepted input, starting at 1;
+out-of-order input is rejected. `status` and the daemon status show the session
+without its text. See the [daemon protocol](daemon-protocol.md#interactive-session).
+
 ## Machine-readable schemas
 
 ```bash

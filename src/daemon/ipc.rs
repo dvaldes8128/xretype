@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     actions::Action,
     catalog::{CatalogEntry, CatalogKind, WorkflowExplanation},
-    daemon::jobs::JobSummary,
+    daemon::{
+        jobs::JobSummary,
+        session::{SessionDirection, SessionInput, SessionKind, SessionSummary},
+    },
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,35 @@ pub enum DaemonRequest {
     Cancel {
         job: u64,
     },
+    /// Open the single interactive session. Fails while another is active.
+    SessionOpen {
+        kind: SessionKind,
+        /// Number of fields the session buffers; at least 1.
+        fields: u32,
+        /// Idle lifetime in milliseconds; the daemon default and cap apply.
+        timeout_ms: Option<u64>,
+    },
+    /// Append to the active field. `seq` must follow the last accepted input
+    /// exactly, so loss, duplication, and reordering are rejected.
+    SessionInput {
+        id: String,
+        seq: u64,
+        input: SessionInput,
+    },
+    SessionNavigate {
+        id: String,
+        direction: SessionDirection,
+    },
+    /// Close the session with one protected paste of its buffered text.
+    SessionCommit {
+        id: String,
+    },
+    /// Discard the session and its text. Served off the worker so Escape is
+    /// never delayed behind queued input, and a stale ID is not an error.
+    SessionCancel {
+        id: String,
+    },
+    SessionStatus,
 }
 
 impl DaemonRequest {
@@ -49,7 +81,13 @@ impl DaemonRequest {
     pub fn is_serialized_input(&self) -> bool {
         matches!(
             self,
-            DaemonRequest::Execute(_) | DaemonRequest::Run { .. } | DaemonRequest::Reload
+            DaemonRequest::Execute(_)
+                | DaemonRequest::Run { .. }
+                | DaemonRequest::Reload
+                | DaemonRequest::SessionOpen { .. }
+                | DaemonRequest::SessionInput { .. }
+                | DaemonRequest::SessionNavigate { .. }
+                | DaemonRequest::SessionCommit { .. }
         )
     }
 }
@@ -76,8 +114,13 @@ pub enum DaemonResponse {
     CatalogEntries(Vec<CatalogEntry>),
     CatalogEntry(CatalogEntry),
     Explanation(WorkflowExplanation),
-    /// Whether a live job matched the cancellation request.
+    /// Whether a live job or session matched the cancellation request.
     Cancelled(bool),
+    SessionOpened {
+        id: String,
+    },
+    /// The active session's redacted summary, or `None` when there is none.
+    Session(Option<SessionSummary>),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,8 +133,7 @@ pub struct DaemonStatus {
     pub active_workflow: Option<String>,
     pub queue_depth: usize,
     pub active_overlay: Option<String>,
-    /// The id of the single active interactive session, reserved for the
-    /// palette and snippet sessions that land with the flagship release.
+    /// The id of the single active interactive session, if any.
     pub active_session: Option<String>,
     /// Redacted summaries of asynchronous single-shot jobs currently running
     /// off the serialized worker.
@@ -227,7 +269,7 @@ fn read_json_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Resu
 mod tests {
     use super::{
         CatalogQuery, DaemonRequest, IncomingRequest, PROTOCOL_VERSION, RequestEnvelope,
-        classify_request,
+        SessionDirection, SessionInput, SessionKind, classify_request,
     };
 
     #[test]
@@ -279,6 +321,43 @@ mod tests {
             let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
             assert!(!decoded.is_serialized_input());
         }
+    }
+
+    #[test]
+    fn session_input_is_serialized_but_cancel_and_status_are_not() {
+        let serialized = [
+            DaemonRequest::SessionOpen {
+                kind: SessionKind::Snippet,
+                fields: 1,
+                timeout_ms: None,
+            },
+            DaemonRequest::SessionInput {
+                id: "s1".to_owned(),
+                seq: 1,
+                input: SessionInput::Text("x".to_owned()),
+            },
+            DaemonRequest::SessionNavigate {
+                id: "s1".to_owned(),
+                direction: SessionDirection::Next,
+            },
+            DaemonRequest::SessionCommit {
+                id: "s1".to_owned(),
+            },
+        ];
+        for request in serialized {
+            assert!(request.is_serialized_input());
+            let encoded = serde_json::to_string(&request).unwrap();
+            let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+            assert!(decoded.is_serialized_input());
+        }
+        // Escape must never queue behind input, and status must stay live.
+        assert!(
+            !DaemonRequest::SessionCancel {
+                id: "s1".to_owned()
+            }
+            .is_serialized_input()
+        );
+        assert!(!DaemonRequest::SessionStatus.is_serialized_input());
     }
 
     #[test]
