@@ -31,7 +31,7 @@ just test
 just install-binaries
 ```
 
-Cargo installs both `xretype` and `xretyped` in `~/.cargo/bin`. Confirm that the
+Cargo installs `xretype`, `xretyped`, and `xretype-key` in `~/.cargo/bin`. Confirm that the
 client is available:
 
 ```bash

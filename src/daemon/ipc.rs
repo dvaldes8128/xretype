@@ -13,12 +13,13 @@ use crate::{
     actions::Action,
     catalog::{CatalogEntry, CatalogKind, WorkflowExplanation},
     daemon::{
+        bridge::BridgeKey,
         jobs::JobSummary,
         session::{SessionDirection, SessionInput, SessionKind, SessionSummary},
     },
 };
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +73,21 @@ pub enum DaemonRequest {
         id: String,
     },
     SessionStatus,
+    /// One key launched by stock xremap for the active session. The key names
+    /// no session ID: a static xremap configuration cannot carry one, so the
+    /// client's monotonic `stamp_ns` decides which session the key belongs to
+    /// and its place in the order. Handled off the worker; the daemon orders
+    /// and applies it shortly after acknowledging.
+    SessionKey {
+        /// The client's process ID. xremap launches clients one at a time and
+        /// the kernel assigns IDs in launch order, so this orders keys.
+        pid: u32,
+        stamp_ns: u64,
+        /// Optional test-only counter used by the stress gate to prove that no
+        /// key was lost, duplicated, or reordered.
+        tag: Option<u64>,
+        key: BridgeKey,
+    },
 }
 
 impl DaemonRequest {
@@ -358,6 +374,29 @@ mod tests {
             .is_serialized_input()
         );
         assert!(!DaemonRequest::SessionStatus.is_serialized_input());
+    }
+
+    #[test]
+    fn bridge_keys_are_acknowledged_off_the_worker() {
+        let request = DaemonRequest::SessionKey {
+            pid: 1,
+            stamp_ns: 42,
+            tag: Some(7),
+            key: crate::daemon::bridge::BridgeKey::Char('a'),
+        };
+        // Ordering happens in the daemon's flusher, so a launched client is
+        // never held behind queued input and Escape is never delayed.
+        assert!(!request.is_serialized_input());
+        let decoded: DaemonRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonRequest::SessionKey {
+                stamp_ns: 42,
+                tag: Some(7),
+                ..
+            }
+        ));
     }
 
     #[test]

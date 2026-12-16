@@ -49,6 +49,11 @@ Use dependency-ordered releases without speculative dates.
   mappings alone.
 - If stock transport fails the gate, automatically move the flagship to a
   pinned companion xremap runner rather than shipping unreliable input.
+- Status: the stock-xremap prototype and its gate exist. The gate passes for
+  human-rate input (10 ms and 5 ms between keys through real xremap) and
+  records a limit near 1 ms, and stock xremap cannot forward release events, so
+  hold-to-talk needs the companion runner. See
+  [xremap integration](xremap-integration.md#session-mode-key-bridge).
 
 ### 0.3 — Flagship palette and structured snippets
 

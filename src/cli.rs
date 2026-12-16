@@ -145,6 +145,45 @@ pub enum SessionCommand {
     Cancel(SessionIdArgs),
     /// Show the active session without revealing its text.
     Status,
+    /// Forward one key to the active session. This is what generated xremap
+    /// session mappings launch; it needs no session ID.
+    Key(SessionKeyArgs),
+    /// Launch many key clients the way xremap does and verify that the daemon
+    /// received every key exactly once, in order. The bridge release gate.
+    Stress(SessionStressArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SessionKeyArgs {
+    /// One printable character, or one of: space, enter, backspace, tab,
+    /// shift-tab, commit, cancel.
+    #[arg(allow_hyphen_values = true)]
+    pub key: String,
+
+    /// Test-only counter the daemon uses to prove ordering without reading
+    /// what was typed.
+    #[arg(long)]
+    pub tag: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionStressArgs {
+    /// How many key clients to launch.
+    #[arg(long, default_value_t = 2000)]
+    pub keys: u64,
+
+    /// Microseconds to wait between launches; 0 launches as fast as possible.
+    #[arg(long, default_value_t = 0)]
+    pub gap_us: u64,
+
+    /// Most clients allowed to run at once.
+    #[arg(long, default_value_t = 64)]
+    pub max_in_flight: usize,
+
+    /// Launch `xretype session key` instead of the lightweight `xretype-key`
+    /// client, to measure how much its start-up cost matters.
+    #[arg(long)]
+    pub full_cli: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -307,6 +346,8 @@ pub struct XremapGenerateArgs {
 pub enum XremapSection {
     Layouts,
     PersonalInfo,
+    /// The experimental session mode; needs its own marker pair.
+    Session,
 }
 
 #[derive(Debug, Args)]
@@ -543,6 +584,11 @@ mod tests {
         assert!(Cli::try_parse_from(["xretype", "session", "commit"]).is_err());
         assert!(Cli::try_parse_from(["xretype", "session", "cancel", "--id", "s1"]).is_ok());
         assert!(Cli::try_parse_from(["xretype", "session", "status"]).is_ok());
+        // Punctuation keys start with a hyphen and still parse as the key.
+        let parsed = Cli::try_parse_from(["xretype", "session", "key", "--tag", "3", "-"]);
+        assert!(parsed.is_ok());
+        assert!(Cli::try_parse_from(["xretype", "session", "key"]).is_err());
+        assert!(Cli::try_parse_from(["xretype", "session", "stress", "--keys", "10"]).is_ok());
     }
 
     #[test]

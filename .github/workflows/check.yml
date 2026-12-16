@@ -90,3 +90,35 @@ jobs:
 
       - name: Compile all targets
         run: cargo check --locked --all-targets
+
+  bridge-gate:
+    name: Key bridge gate
+    # Pinned: same gtk4-layer-shell constraint as the check job.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libgtk4-layer-shell-dev \
+            libgraphene-1.0-dev \
+            pkg-config
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: stable
+
+      - name: Run the key bridge gate
+        run: just session-stress

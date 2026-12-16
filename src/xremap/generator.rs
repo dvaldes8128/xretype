@@ -25,11 +25,20 @@ const OLD_INFO_BEGIN: &str =
 const INFO_BEGIN: &str =
     "# BEGIN GENERATED PERSONAL_INFO (run: xretype xremap generate --only personal-info)";
 const INFO_END: &str = "# END GENERATED PERSONAL_INFO";
+const SESSION_BEGIN: &str =
+    "# BEGIN GENERATED SESSION (run: xretype xremap generate --only session)";
+const SESSION_END: &str = "# END GENERATED SESSION";
+
+/// The key that opens an interactive session and enters the session mode.
+const SESSION_TRIGGER: &str = "F21";
+/// The xremap mode in which keys are forwarded to the daemon's session.
+const SESSION_MODE: &str = "xretype_session";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerateSection {
     Layouts,
     PersonalInfo,
+    Session,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +64,14 @@ pub fn generate(config: &Config, options: &GenerateOptions) -> Result<bool> {
         updated = generate_layouts(&root, &executable, &updated)?;
     }
 
+    // The experimental session block is opt-in: it is generated only where
+    // config.yml carries its markers, unless it is requested explicitly.
+    if options.section == Some(GenerateSection::Session)
+        || (options.section.is_none() && has_marker(&updated, SESSION_BEGIN))
+    {
+        updated = generate_session(&executable, &updated)?;
+    }
+
     let changed = updated != original;
     if options.dry_run {
         print!("{updated}");
@@ -68,6 +85,128 @@ pub fn generate(config: &Config, options: &GenerateOptions) -> Result<bool> {
         atomic_write(&config_path, updated.as_bytes())?;
     }
     Ok(changed)
+}
+
+fn has_marker(text: &str, marker: &str) -> bool {
+    text.lines().any(|line| line.trim() == marker)
+}
+
+/// The lightweight key client installed next to `xretype`. xremap starts one
+/// process per key event, so a mapping must not launch the full CLI, whose
+/// graphical libraries make every start tens of milliseconds slower.
+fn key_client(executable: &Path) -> PathBuf {
+    executable.with_file_name("xretype-key")
+}
+
+fn generate_session(executable: &Path, config_text: &str) -> Result<String> {
+    let client = key_client(executable);
+    if !client.is_file() {
+        eprintln!(
+            "warning: {} does not exist; the generated session mappings need it. Install all \
+             binaries (`just install-binaries`) or set [xremap] executable to an xretype \
+             installed beside xretype-key.",
+            client.display()
+        );
+    }
+    let block = render_session(executable);
+    replace_generated_block(
+        config_text,
+        &[SESSION_BEGIN],
+        SESSION_END,
+        SESSION_BEGIN,
+        block.trim_end(),
+    )
+}
+
+/// Printable keys of a US keyboard as `(xremap key, plain, shifted)`. xremap
+/// names physical keys, so this assumes a US layout; other layouts need their
+/// own table.
+fn session_printable_keys() -> Vec<(String, String, String)> {
+    let mut keys = Vec::new();
+    for letter in 'a'..='z' {
+        keys.push((
+            letter.to_string(),
+            letter.to_string(),
+            letter.to_ascii_uppercase().to_string(),
+        ));
+    }
+    for (digit, shifted) in "1234567890".chars().zip("!@#$%^&*()".chars()) {
+        keys.push((digit.to_string(), digit.to_string(), shifted.to_string()));
+    }
+    for (name, plain, shifted) in [
+        ("GRAVE", "`", "~"),
+        ("MINUS", "-", "_"),
+        ("EQUAL", "=", "+"),
+        ("LEFTBRACE", "[", "{"),
+        ("RIGHTBRACE", "]", "}"),
+        ("BACKSLASH", "\\", "|"),
+        ("SEMICOLON", ";", ":"),
+        ("APOSTROPHE", "'", "\""),
+        ("COMMA", ",", "<"),
+        ("DOT", ".", ">"),
+        ("SLASH", "/", "?"),
+    ] {
+        keys.push((name.to_owned(), plain.to_owned(), shifted.to_owned()));
+    }
+    keys
+}
+
+/// The session mode: every printable key, navigation, commit, and cancel
+/// forwarded to the daemon's single interactive session by a launch mapping.
+/// Escape and commit switch xremap back to the default mode before launching,
+/// so the keyboard returns to normal even when xretyped is down.
+fn render_session(executable: &Path) -> String {
+    let client = key_client(executable);
+    let send = |key: &str| {
+        format!(
+            "        - launch: {}",
+            json_argv(&[path_string(&client), key.to_owned()])
+        )
+    };
+    let mut lines = vec![
+        "  - name: XReType Session Trigger".to_owned(),
+        "    remap:".to_owned(),
+        format!("      {SESSION_TRIGGER}:"),
+        format!("        - set_mode: {SESSION_MODE}"),
+        format!(
+            "        - launch: {}",
+            json_argv(&[
+                path_string(executable),
+                "session".to_owned(),
+                "open".to_owned(),
+                "--kind".to_owned(),
+                "palette".to_owned(),
+            ])
+        ),
+        String::new(),
+        "  - name: XReType Session".to_owned(),
+        format!("    mode: {SESSION_MODE}"),
+        "    exact_match: true".to_owned(),
+        "    remap:".to_owned(),
+    ];
+    for (key, action, leaves_mode) in [
+        ("Esc", "cancel", true),
+        ("Ctrl-Enter", "commit", true),
+        ("Tab", "tab", false),
+        ("Shift-Tab", "shift-tab", false),
+        ("Backspace", "backspace", false),
+        ("Enter", "enter", false),
+        ("Space", "space", false),
+        ("Shift-Space", "space", false),
+    ] {
+        lines.push(format!("      {}:", yaml_key(key)));
+        if leaves_mode {
+            lines.push("        - set_mode: default".to_owned());
+        }
+        lines.push(send(action));
+    }
+    for (key, plain, shifted) in session_printable_keys() {
+        lines.push(format!("      {}:", yaml_key(&key)));
+        lines.push(send(&plain));
+        lines.push(format!("      {}:", yaml_key(&shifted_key(&key))));
+        lines.push(send(&shifted));
+    }
+    lines.join("\n")
 }
 
 fn generate_layouts(root: &Path, executable: &Path, config_text: &str) -> Result<String> {
@@ -726,6 +865,39 @@ mod tests {
         let output =
             replace_generated_block(input, &["# OLD"], "# END", "# NEW", "new body").unwrap();
         assert_eq!(output, "before\n  # NEW\nnew body\n  # END\nafter\n");
+    }
+
+    #[test]
+    fn session_block_escapes_to_the_default_mode_before_any_launch() {
+        let block = super::render_session(Path::new("/opt/xretype/bin/xretype"));
+        // Printable keys go through the lightweight client, never the full CLI.
+        assert!(block.contains(r#"- launch: ["/opt/xretype/bin/xretype-key", "a"]"#));
+        assert!(block.contains(r#"- launch: ["/opt/xretype/bin/xretype-key", "A"]"#));
+        assert!(block.contains(r#"- launch: ["/opt/xretype/bin/xretype-key", "\\"]"#));
+        assert!(block.contains(r#"- launch: ["/opt/xretype/bin/xretype-key", "\""]"#));
+        // Esc and commit return xremap to the default mode first, so a daemon
+        // failure can never leave the keyboard captured.
+        for key in ["Esc", "Ctrl-Enter"] {
+            let start = block.find(&format!("      {key}:\n")).unwrap();
+            let body: Vec<&str> = block[start..].lines().skip(1).take(2).collect();
+            assert_eq!(body[0].trim(), "- set_mode: default", "{key}");
+            assert!(body[1].contains("xretype-key"), "{key}");
+        }
+        // The trigger enters the mode before it asks the daemon to open.
+        let trigger = block.split("XReType Session\n").next().unwrap();
+        assert!(
+            trigger.find("set_mode: xretype_session").unwrap() < trigger.find("launch").unwrap()
+        );
+    }
+
+    #[test]
+    fn session_block_is_generated_only_where_its_markers_exist() {
+        use super::{SESSION_BEGIN, has_marker};
+        assert!(!has_marker("keymap:\n  - name: x\n", SESSION_BEGIN));
+        assert!(has_marker(
+            &format!("keymap:\n  {SESSION_BEGIN}\n"),
+            SESSION_BEGIN
+        ));
     }
 
     #[test]

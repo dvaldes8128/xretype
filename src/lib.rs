@@ -12,6 +12,7 @@ pub mod visual;
 pub mod xremap;
 
 mod schema;
+mod stress;
 
 use std::io;
 
@@ -44,6 +45,17 @@ pub fn run(cli: Cli) -> Result<()> {
             (true, Some(_)) => anyhow::bail!("--write cannot be combined with TARGET"),
             (false, None) => anyhow::bail!("schema needs a TARGET or --write"),
         };
+    }
+    // A bridge key is launched per key event by xremap. It needs neither the
+    // configuration file nor error notifications (a rejected stale key must
+    // not pop a desktop notification), and it must be fast and consistent.
+    if let Command::Session(args) = &cli.command
+        && let SessionCommand::Key(key) = &args.command
+    {
+        if cli.standalone {
+            anyhow::bail!("--standalone cannot be used with session commands");
+        }
+        return run_session_key(key);
     }
     if matches!(cli.command, Command::Doctor) {
         return doctor::run(cli.config.as_deref());
@@ -176,6 +188,7 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
                         section: args.only.map(|section| match section {
                             XremapSection::Layouts => xremap::GenerateSection::Layouts,
                             XremapSection::PersonalInfo => xremap::GenerateSection::PersonalInfo,
+                            XremapSection::Session => xremap::GenerateSection::Session,
                         }),
                         dry_run: args.dry_run,
                         check: args.check,
@@ -221,6 +234,25 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
     }
 }
 
+fn run_session_key(args: &cli::SessionKeyArgs) -> Result<()> {
+    send_session_key(&args.key, args.tag)
+}
+
+/// Forward one key to the active session, stamped with this process's start.
+/// Shared by `xretype session key` and the lightweight `xretype-key` client.
+pub fn send_session_key(key: &str, tag: Option<u64>) -> Result<()> {
+    let key = daemon::BridgeKey::parse(key)?;
+    match daemon::call(daemon::DaemonRequest::SessionKey {
+        pid: std::process::id(),
+        stamp_ns: daemon::process_start_ns(),
+        tag,
+        key,
+    })? {
+        daemon::DaemonResponse::Done => Ok(()),
+        _ => anyhow::bail!("xretyped returned an unexpected session response"),
+    }
+}
+
 fn run_session(command: SessionCommand) -> Result<()> {
     use daemon::{DaemonRequest, DaemonResponse, SessionDirection, SessionInput, SessionKind};
 
@@ -252,6 +284,8 @@ fn run_session(command: SessionCommand) -> Result<()> {
         SessionCommand::Commit(args) => DaemonRequest::SessionCommit { id: args.id },
         SessionCommand::Cancel(args) => DaemonRequest::SessionCancel { id: args.id },
         SessionCommand::Status => DaemonRequest::SessionStatus,
+        SessionCommand::Key(args) => return run_session_key(&args),
+        SessionCommand::Stress(args) => return stress::run(&args),
     };
     match daemon::call(request)? {
         // Successful input, navigation, and commit are quiet, like actions.
@@ -259,18 +293,20 @@ fn run_session(command: SessionCommand) -> Result<()> {
         DaemonResponse::SessionOpened { id } => println!("{id}"),
         DaemonResponse::Cancelled(true) => println!("cancelled"),
         DaemonResponse::Cancelled(false) => println!("no matching session"),
-        DaemonResponse::Session(Some(session)) => println!(
-            "session {} ({}): field {} of {}, last sequence {}, age {} ms",
-            session.id,
-            match session.kind {
-                SessionKind::Snippet => "snippet",
-                SessionKind::Palette => "palette",
-            },
-            session.field + 1,
-            session.fields,
-            session.last_seq,
-            session.age_ms
-        ),
+        DaemonResponse::Session(Some(session)) => {
+            println!(
+                "session {} ({}): field {} of {}, last sequence {}, age {} ms",
+                session.id,
+                session.kind.label(),
+                session.field + 1,
+                session.fields,
+                session.last_seq,
+                session.age_ms
+            );
+            if session.bridge != daemon::BridgeStats::default() {
+                println!("key bridge: {}", stress::describe(&session.bridge));
+            }
+        }
         DaemonResponse::Session(None) => println!("no active session"),
         _ => anyhow::bail!("xretyped returned an unexpected session response"),
     }

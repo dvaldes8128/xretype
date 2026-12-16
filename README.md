@@ -8,10 +8,12 @@ shortcuts, and modes; xretype handles the stateful work behind them: serialized
 input, protected paste, personal-information lookup, workflows, notifications,
 and keyboard-layout overlays.
 
-The package installs two binaries:
+The package installs three binaries:
 
 - `xretype` is the command-line client and standalone recovery tool.
 - `xretyped` is the persistent per-user service used by normal commands.
+- `xretype-key` is a tiny client that generated xremap session mappings launch
+  once per key event. It is separate so it starts in milliseconds.
 
 ## Highlights
 

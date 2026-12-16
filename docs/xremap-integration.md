@@ -240,3 +240,103 @@ Do not replace an existing `config.yml`; instead add the two marker pairs to its
 The companion `contrib/systemd/xremap.service` is an example, not a portable
 drop-in. Adjust its xremap executable and `--device` selector for the host before
 enabling it.
+
+## Session mode (key bridge)
+
+This feature is experimental. It lets stock xremap drive the daemon's single
+interactive session, which the palette and snippets of later releases build on:
+while a session is open, xremap captures the keyboard and forwards each key to
+the daemon, which buffers the text until you commit it as one protected paste.
+
+Opt in by adding a marker pair inside `keymap`, then generate it:
+
+```yaml
+keymap:
+  # BEGIN GENERATED SESSION (run: xretype xremap generate --only session)
+  # END GENERATED SESSION
+```
+
+```bash
+xretype xremap generate --only session
+```
+
+Plain `xretype xremap generate` fills the block only where the markers exist.
+The generated mappings are:
+
+- `F21` sets xremap to the `xretype_session` mode and runs
+  `xretype session open --kind palette`.
+- In that mode every printable key of a US keyboard, with and without Shift,
+  plus Space, Enter, Backspace, Tab, and Shift-Tab, launches
+  `xretype-key KEY`. Other key combinations pass through unchanged
+  (`exact_match`), and a US layout is assumed because xremap names physical
+  keys.
+- `Esc` cancels and `Ctrl-Enter` commits. Both set the mode back to `default`
+  *before* launching their command, so the keyboard returns to normal even when
+  xretyped is stopped. A key typed while no session is open is rejected by the
+  client and dropped; it never reaches the application.
+
+Mappings launch `xretype-key`, installed beside `xretype`, rather than the full
+CLI. xremap starts one process per key event, and the full CLI loads the
+graphical libraries on every start (measured here: roughly 50 to 80 ms per
+launch against about 5 ms for `xretype-key`). In a saturating burst of 1,000
+keys, the full CLI had more than 80% of its keys rejected as late, because its
+clients took longer to start than the daemon's ordering window; `xretype-key`
+passes the same burst at 2,000 keys. Generation warns when `xretype-key` is
+missing next to the configured executable.
+
+### How ordering works
+
+Each launched process reports its process ID and a monotonic timestamp. The
+daemon orders keys by process ID, which is launch order, holds each for 30 ms
+so earlier launches can catch up, and rejects any key it can no longer place
+instead of applying it out of order. See the
+[daemon protocol](daemon-protocol.md#xremap-key-bridge) for the details.
+
+### The release gate
+
+Two checks decide whether this transport is reliable enough to ship:
+
+- `just session-stress` runs in CI. It launches `xretype-key` clients the way
+  xremap does against a throwaway daemon, at 100 keys/s, at 500 keys/s, and one
+  client at a time, and fails unless the daemon's counters show every key once
+  and in order. A saturation run, as fast as the host can spawn processes, is
+  reported but does not gate.
+- `scripts/xremap-bridge-check.py` removes the simulation. It runs the real
+  `xremap` against a virtual keyboard that only ever emits F13 to F24, with a
+  separate throwaway daemon, and checks the same counters. It needs access to
+  `/dev/uinput`, so it runs by hand (`just xremap-bridge-check`), not in CI.
+
+Results with xremap 0.15.20 on the development machine, 1,200 keys per spacing
+(100 bursts of 12 keys):
+
+| Keys apart | Result                                              |
+| ---------- | --------------------------------------------------- |
+| 10 ms      | no key lost, duplicated, or reordered               |
+| 5 ms       | no key lost, duplicated, or reordered               |
+| 2 ms       | clean in this run                                   |
+| 1 ms       | none lost; about 1% of keys swapped with a neighbor |
+| 0 ms       | none lost; about half of the keys out of order      |
+
+The limit comes from xremap, not from the daemon. In these runs the clients
+were not xremap's direct children, and their process IDs only approximate the
+order of the events when those arrive within a millisecond or so of each other;
+no later stage can recover what the process IDs and timestamps no longer
+record. (Ordering by process ID is still the better signal: in a side experiment
+with the same setup, ordering by the clients' own timestamps produced more
+swaps at every spacing under 5 ms.) Human typing and key repeat are an order
+of magnitude slower than the gated 5 ms. Programmatic input that arrives
+faster, such as macros, voice typing, or another tool injecting keys, can be
+reordered when it passes through the session mode. If that matters, the
+roadmap's fallback is a pinned companion xremap runner with in-process
+forwarding.
+
+### Repeats and release events
+
+xremap launches the mapping again for every key-repeat event, so holding a key
+produces one launch per repeat, which the daemon coalesces into one input. It
+does **not** launch on key release: in the probe, one press, five repeats, and
+one release launched six clients, not seven. Stock xremap therefore cannot
+forward release events through `launch`, so a hold-to-talk interaction (which
+needs the release) is not available on this transport, while toggle-style
+dictation, which needs only presses, is.
+

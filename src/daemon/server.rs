@@ -24,18 +24,22 @@ use crate::{
     clipboard::Sensitivity,
     config::Config,
     daemon::{
+        bridge::{BridgeEvent, monotonic_ns},
         ipc::{
             CatalogQuery, DaemonRequest, DaemonResponse, DaemonStatus, IncomingRequest,
             PROTOCOL_VERSION, ResponseEnvelope, read_request, runtime_root, write_response,
         },
         jobs::{CancelToken, JobKind, JobRegistry},
-        session::SessionRegistry,
+        session::{KeyOutcome, SessionRegistry},
     },
 };
 
 /// How often an abandoned session is checked for expiry, so its buffered text
 /// is dropped promptly instead of lingering until the next request.
 const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often held bridge keys are checked for release while any are pending.
+const BRIDGE_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Upper bound on a single off-worker catalog query, after which its result is
 /// discarded. Catalog loads are bounded by local files, but every asynchronous
@@ -57,6 +61,8 @@ struct ConnectionContext {
     jobs: Arc<JobRegistry>,
     sessions: Arc<SessionRegistry>,
     worker: Sender<Job>,
+    /// Wakes the bridge flusher after a key is queued.
+    bridge_wake: Sender<()>,
 }
 
 struct SocketGuard(PathBuf);
@@ -101,6 +107,8 @@ pub fn serve(config: Config) -> Result<()> {
         Arc::clone(&sessions),
     );
     spawn_session_reaper(Arc::clone(&sessions));
+    let bridge_wake =
+        spawn_bridge_flusher(Arc::clone(&sessions), job_tx.clone(), Arc::clone(&status));
     spawn_watcher(automation_path, job_tx.clone())?;
 
     for stream in listener.incoming() {
@@ -112,6 +120,7 @@ pub fn serve(config: Config) -> Result<()> {
                     jobs: Arc::clone(&jobs),
                     sessions: Arc::clone(&sessions),
                     worker: job_tx.clone(),
+                    bridge_wake: bridge_wake.clone(),
                 };
                 thread::spawn(move || handle_connection(stream, context));
             }
@@ -157,14 +166,17 @@ fn run_on_worker(
     request: DaemonRequest,
     context: &ConnectionContext,
 ) -> std::result::Result<DaemonResponse, String> {
+    submit_to_worker(&context.worker, &context.status, request)
+}
+
+fn submit_to_worker(
+    worker: &Sender<Job>,
+    status: &Mutex<DaemonStatus>,
+    request: DaemonRequest,
+) -> std::result::Result<DaemonResponse, String> {
     let (response_tx, response_rx) = mpsc::channel();
-    context
-        .status
-        .lock()
-        .expect("status mutex poisoned")
-        .queue_depth += 1;
-    if context
-        .worker
+    status.lock().expect("status mutex poisoned").queue_depth += 1;
+    if worker
         .send(Job::Request {
             request,
             response: response_tx,
@@ -200,6 +212,26 @@ fn handle_offworker(
             Ok(DaemonResponse::Cancelled(context.sessions.cancel(&id)))
         }
         DaemonRequest::SessionStatus => Ok(DaemonResponse::Session(context.sessions.summary())),
+        DaemonRequest::SessionKey {
+            pid,
+            stamp_ns,
+            tag,
+            key,
+        } => {
+            let outcome = context
+                .sessions
+                .bridge_key(BridgeEvent {
+                    pid,
+                    stamp_ns,
+                    tag,
+                    key,
+                })
+                .map_err(|error| format!("{error:#}"))?;
+            if outcome == KeyOutcome::Queued {
+                let _ = context.bridge_wake.send(());
+            }
+            Ok(DaemonResponse::Done)
+        }
         // Serialized requests are routed to the worker before reaching here.
         DaemonRequest::Execute(_)
         | DaemonRequest::Run { .. }
@@ -324,6 +356,7 @@ fn spawn_worker(
                         | DaemonRequest::Catalog(_)
                         | DaemonRequest::Cancel { .. }
                         | DaemonRequest::SessionCancel { .. }
+                        | DaemonRequest::SessionKey { .. }
                         | DaemonRequest::SessionStatus => Err(anyhow::anyhow!(
                             "request must be handled off the serialized worker"
                         )),
@@ -338,6 +371,42 @@ fn spawn_worker(
             }
         }
     });
+}
+
+/// Release held bridge keys in stamp order once they are old enough, apply
+/// them, and send a due commit to the serialized worker. The returned sender
+/// wakes it; while idle it blocks, so an unused bridge costs nothing.
+fn spawn_bridge_flusher(
+    sessions: Arc<SessionRegistry>,
+    worker: Sender<Job>,
+    status: Arc<Mutex<DaemonStatus>>,
+) -> Sender<()> {
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        while wake_rx.recv().is_ok() {
+            loop {
+                // Drain wake-ups before checking, so one sent after the final
+                // pending check is still waiting when this loop ends.
+                while wake_rx.try_recv().is_ok() {}
+                let outcome = sessions.bridge_flush(monotonic_ns());
+                if let Some(id) = outcome.commit {
+                    // The commit key was already acknowledged to its client, so
+                    // a failure can only be logged, never returned. The log
+                    // line names no text.
+                    if let Err(error) =
+                        submit_to_worker(&worker, &status, DaemonRequest::SessionCommit { id })
+                    {
+                        eprintln!("xretyped: session commit failed: {error}");
+                    }
+                }
+                if sessions.bridge_pending() == 0 {
+                    break;
+                }
+                thread::sleep(BRIDGE_FLUSH_INTERVAL);
+            }
+        }
+    });
+    wake_tx
 }
 
 fn spawn_session_reaper(sessions: Arc<SessionRegistry>) {

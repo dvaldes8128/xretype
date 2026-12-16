@@ -23,6 +23,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
   run off the serialized input worker with per-job deadlines, cancellation,
   and stale-result discard, so long work never delays queued input.
 
+- Interactive session RPCs in the daemon: one active session with per-field
+  buffers, strictly ordered input, stale-ID rejection, an off-worker cancel,
+  a timeout reaper, and a single protected paste on commit (protocol 3).
+- An experimental stock-xremap key bridge (protocol 4): `xretype xremap
+  generate --only session` writes a session mode that forwards every printable
+  key, navigation, commit, and cancel to the daemon through per-key `launch`
+  mappings, using the new lightweight `xretype-key` client. The daemon orders
+  keys by launch (process ID), coalesces repeats, and rejects stale and late
+  keys instead of applying them out of order.
+- The bridge release gate: `just session-stress` launches key clients the way
+  xremap does and has the daemon prove, from counters alone, that none was
+  lost, duplicated, or reordered. `scripts/xremap-bridge-check.py` repeats it
+  through a real xremap using a virtual keyboard.
+
 ### Fixed
 
 - Preserve shifted keys and modifier transparency in generated xremap layouts.

@@ -10,3 +10,9 @@ keymap:
   # BEGIN GENERATED LAYOUTS (run: xretype xremap generate --only layouts)
   # Run xretype xremap generate to replace this line.
   # END GENERATED LAYOUTS
+
+  # Experimental: the xremap key bridge for interactive sessions. Remove this
+  # pair to leave it out; `xretype xremap generate` only fills it when present.
+  # BEGIN GENERATED SESSION (run: xretype xremap generate --only session)
+  # Run xretype xremap generate to replace this line.
+  # END GENERATED SESSION

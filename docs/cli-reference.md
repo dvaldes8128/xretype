@@ -211,6 +211,25 @@ Text is read from standard input so it never appears in process arguments.
 out-of-order input is rejected. `status` and the daemon status show the session
 without its text. See the [daemon protocol](daemon-protocol.md#interactive-session).
 
+Two more subcommands serve the xremap key bridge, which has no session ID to
+send:
+
+```bash
+xretype session key a                   # one printable character
+xretype session key backspace           # or space, enter, tab, shift-tab, commit, cancel
+xretype session stress --keys 2000      # the bridge release gate; needs an open session
+```
+
+`key` forwards one key to the active session and exits quietly. Generated
+xremap mappings launch the equivalent `xretype-key` binary instead, which does
+the same without loading the graphical libraries, so each launch takes a few
+milliseconds rather than tens. `stress` launches `xretype-key` clients the way
+xremap does (`--gap-us` paces them, `--max-in-flight` bounds them,
+`--full-cli` launches `xretype session key` instead) and prints the daemon's
+counters with a pass or fail verdict. `just session-stress` runs it against a
+throwaway daemon. `status` also prints the bridge counters once a key arrived.
+See [xremap integration](xremap-integration.md#session-mode-key-bridge).
+
 ## Machine-readable schemas
 
 ```bash
@@ -334,12 +353,16 @@ xretype xremap generate --check
 xretype xremap generate
 xretype xremap generate --only layouts
 xretype xremap generate --only personal-info
+xretype xremap generate --only session
 ```
 
 `--dry-run` prints the entire prospective `config.yml`. `--check` exits with an
 error when generated content differs. They conflict with each other. Normal
 generation prints `updated` or `unchanged` and creates `config.yml.bak` only
 when content changes.
+
+The experimental session block is generated only when `config.yml` carries its
+marker pair, or when `--only session` asks for it explicitly.
 
 See [xremap integration](xremap-integration.md) for the required source tree and
 markers.

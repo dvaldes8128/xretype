@@ -22,6 +22,10 @@ use std::{
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::bridge::{
+    BridgeEvent, BridgeKey, BridgeStats, Rejection, Reorder, Step, coalesce, monotonic_ns,
+};
+
 /// Idle lifetime of a session when the opener does not choose one.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest lifetime a client may request.
@@ -75,6 +79,28 @@ pub struct SessionSummary {
     /// The sequence number of the last accepted input; `0` before any.
     pub last_seq: u64,
     pub age_ms: u64,
+    /// What the xremap key bridge did with this session's events. Counts only.
+    #[serde(default)]
+    pub bridge: BridgeStats,
+}
+
+/// What a bridge key did on arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// Held for ordering; the flusher must be woken.
+    Queued,
+    /// A cancel key ended the session immediately.
+    Cancelled,
+}
+
+/// What releasing the held bridge keys decided.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlushOutcome {
+    /// Set when a commit key was released: the caller must commit this ID on
+    /// the serialized worker.
+    pub commit: Option<String>,
+    /// Keys still held for ordering.
+    pub pending: usize,
 }
 
 struct Session {
@@ -85,9 +111,44 @@ struct Session {
     last_seq: u64,
     started: Instant,
     deadline: Instant,
+    /// `CLOCK_MONOTONIC` at open, for rejecting bridge keys stamped earlier.
+    opened_ns: u64,
+    bridge: Reorder,
+    /// A commit key was released and the commit is on its way to the worker.
+    closing: bool,
 }
 
 impl Session {
+    /// Apply one input with the next sequence number.
+    fn apply(&mut self, input: SessionInput) -> Result<()> {
+        let buffer = &mut self.buffers[self.field];
+        match input {
+            SessionInput::Text(text) => {
+                if buffer.len() + text.len() > MAX_FIELD_BYTES {
+                    bail!("session field exceeds the {MAX_FIELD_BYTES} byte limit");
+                }
+                buffer.push_str(&text);
+            }
+            SessionInput::Backspace { count } => {
+                for _ in 0..count {
+                    if buffer.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.last_seq += 1;
+        Ok(())
+    }
+
+    fn navigate(&mut self, direction: SessionDirection) {
+        let count = self.buffers.len();
+        self.field = match direction {
+            SessionDirection::Next => (self.field + 1) % count,
+            SessionDirection::Previous => (self.field + count - 1) % count,
+        };
+    }
+
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -102,6 +163,7 @@ impl Session {
             age_ms: Instant::now()
                 .saturating_duration_since(self.started)
                 .as_millis() as u64,
+            bridge: self.bridge.stats(),
         }
     }
 }
@@ -146,6 +208,9 @@ impl SessionRegistry {
             last_seq: 0,
             started: now,
             deadline: now + timeout,
+            opened_ns: monotonic_ns(),
+            bridge: Reorder::default(),
+            closing: false,
         });
         Ok(id)
     }
@@ -157,37 +222,103 @@ impl SessionRegistry {
             if seq != expected {
                 bail!("out-of-order session input: expected sequence {expected}, got {seq}");
             }
-            let buffer = &mut session.buffers[session.field];
-            match input {
-                SessionInput::Text(text) => {
-                    if buffer.len() + text.len() > MAX_FIELD_BYTES {
-                        bail!("session field exceeds the {MAX_FIELD_BYTES} byte limit");
-                    }
-                    buffer.push_str(&text);
-                }
-                SessionInput::Backspace { count } => {
-                    for _ in 0..count {
-                        if buffer.pop().is_none() {
-                            break;
-                        }
-                    }
-                }
-            }
-            session.last_seq = seq;
-            Ok(())
+            session.apply(input)
         })
     }
 
     /// Move to the next or previous field, wrapping at the ends.
     pub fn navigate(&self, id: &str, direction: SessionDirection) -> Result<()> {
         self.with_session(id, |session| {
-            let count = session.buffers.len();
-            session.field = match direction {
-                SessionDirection::Next => (session.field + 1) % count,
-                SessionDirection::Previous => (session.field + count - 1) % count,
-            };
+            session.navigate(direction);
             Ok(())
         })
+    }
+
+    /// Accept one key launched by the xremap bridge for the active session.
+    /// The key names no session ID: it targets whichever session is live, and
+    /// its client stamp decides whether it belongs to it. A cancel key acts at
+    /// once; every other key is held until it can be released in stamp order.
+    pub fn bridge_key(&self, event: BridgeEvent) -> Result<KeyOutcome> {
+        let mut active = self.lock();
+        drop_if_expired(&mut active);
+        let Some(session) = active.as_mut() else {
+            bail!("no active session; the session key is stale");
+        };
+        if event.stamp_ns < session.opened_ns {
+            session.bridge.record_stale(1);
+            bail!("{}", Rejection::Stale);
+        }
+        if session.closing {
+            session.bridge.record_stale(1);
+            bail!("the session is already committing");
+        }
+        if event.key == BridgeKey::Cancel {
+            *active = None;
+            return Ok(KeyOutcome::Cancelled);
+        }
+        session
+            .bridge
+            .ingest(event, session.opened_ns)
+            .map(|()| KeyOutcome::Queued)
+            .map_err(|rejection| anyhow::anyhow!("{rejection}"))
+    }
+
+    /// Release the bridge keys old enough to order, apply them, and report
+    /// whether a commit is due. Called by the daemon's flusher.
+    pub fn bridge_flush(&self, now_ns: u64) -> FlushOutcome {
+        let mut active = self.lock();
+        drop_if_expired(&mut active);
+        let Some(session) = active.as_mut() else {
+            return FlushOutcome::default();
+        };
+        let released = session.bridge.release(now_ns);
+        if released.is_empty() {
+            return FlushOutcome {
+                commit: None,
+                pending: session.bridge.pending(),
+            };
+        }
+        // Events stamped after a commit key belong to no live session.
+        let cut = released
+            .iter()
+            .position(|event| event.key == BridgeKey::Commit)
+            .map_or(released.len(), |index| index + 1);
+        let (live, after_commit) = released.split_at(cut);
+        session.bridge.record_stale(after_commit.len() as u64);
+
+        let (steps, merged) = coalesce(live);
+        let mut applied = live.len() as u64;
+        let mut commit = false;
+        for step in steps {
+            match step {
+                Step::Input(input) => {
+                    // A rejected input (field limit) is dropped and counted; it
+                    // never consumes a sequence number.
+                    if session.apply(input).is_err() {
+                        session.bridge.record_overflow();
+                        applied = applied.saturating_sub(1);
+                    }
+                }
+                Step::Navigate(direction) => session.navigate(direction),
+                Step::Commit => commit = true,
+            }
+        }
+        session.bridge.record_applied(applied, merged);
+        if commit {
+            session.closing = true;
+            session.bridge.clear();
+        }
+        FlushOutcome {
+            commit: commit.then(|| session.id.clone()),
+            pending: session.bridge.pending(),
+        }
+    }
+
+    /// Whether any bridge key is still waiting to be released.
+    pub fn bridge_pending(&self) -> usize {
+        self.lock()
+            .as_ref()
+            .map_or(0, |session| session.bridge.pending())
     }
 
     /// Close the session and hand back its text, fields concatenated in order,
@@ -272,7 +403,29 @@ fn nonce() -> u32 {
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_FIELD_BYTES, SessionDirection, SessionInput, SessionKind, SessionRegistry};
+    use super::{
+        BridgeEvent, BridgeKey, KeyOutcome, MAX_FIELD_BYTES, SessionDirection, SessionInput,
+        SessionKind, SessionRegistry, monotonic_ns,
+    };
+
+    /// A bridge key launched `offset` ns after the session opened by process
+    /// number `pid`; later pids were launched later.
+    fn key(pid: u32, offset: u64, key: BridgeKey) -> BridgeEvent {
+        BridgeEvent {
+            pid,
+            stamp_ns: monotonic_ns() + offset,
+            tag: None,
+            key,
+        }
+    }
+
+    fn typed(registry: &SessionRegistry, text: &str) {
+        for (index, character) in text.chars().enumerate() {
+            registry
+                .bridge_key(key(100 + index as u32, 0, BridgeKey::Char(character)))
+                .unwrap();
+        }
+    }
 
     fn text(value: &str) -> SessionInput {
         SessionInput::Text(value.to_owned())
@@ -390,5 +543,107 @@ mod tests {
         assert!(error.to_string().contains("byte limit"));
         // A rejected input does not consume its sequence number.
         registry.input(&id, 2, text("ok")).unwrap();
+    }
+
+    #[test]
+    fn bridge_keys_apply_in_launch_order_whatever_their_arrival_order() {
+        let registry = SessionRegistry::new();
+        let id = registry.open(SessionKind::Snippet, 2, None).unwrap();
+        // Arrival order scrambles launch (pid) order, and the stamps are not in
+        // launch order either.
+        for (pid, offset, bridge_key) in [
+            (103, 10, BridgeKey::Char('c')),
+            (101, 30, BridgeKey::Char('a')),
+            (105, 5, BridgeKey::Next),
+            (102, 20, BridgeKey::Char('b')),
+            (104, 0, BridgeKey::Backspace),
+            (106, 1, BridgeKey::Char('z')),
+        ] {
+            assert_eq!(
+                registry.bridge_key(key(pid, offset, bridge_key)).unwrap(),
+                KeyOutcome::Queued
+            );
+        }
+        // Nothing is applied while the reorder window is still open.
+        assert_eq!(registry.bridge_flush(monotonic_ns()).pending, 6);
+        let outcome = registry.bridge_flush(u64::MAX);
+        assert_eq!((outcome.commit, outcome.pending), (None, 0));
+        let summary = registry.summary().unwrap();
+        assert_eq!(summary.field, 1);
+        assert_eq!(summary.bridge.applied, 6);
+        // a, b, c, then backspace removes c; Next; z lands in the second field.
+        assert_eq!(registry.commit(&id).unwrap(), "abz");
+    }
+
+    #[test]
+    fn a_bridge_commit_key_closes_the_session_and_ends_input() {
+        let registry = SessionRegistry::new();
+        let id = registry.open(SessionKind::Palette, 1, None).unwrap();
+        typed(&registry, "hi");
+        registry.bridge_key(key(200, 0, BridgeKey::Commit)).unwrap();
+        // A key launched after the commit is already stale.
+        registry
+            .bridge_key(key(201, 0, BridgeKey::Char('!')))
+            .unwrap();
+        let outcome = registry.bridge_flush(u64::MAX);
+        assert_eq!(outcome.commit.as_deref(), Some(id.as_str()));
+        // The commit key is acknowledged, but nothing more is accepted.
+        let error = registry
+            .bridge_key(key(202, 0, BridgeKey::Char('?')))
+            .unwrap_err();
+        assert!(error.to_string().contains("committing"));
+        assert_eq!(registry.commit(&id).unwrap(), "hi");
+        assert!(registry.summary().is_none());
+    }
+
+    #[test]
+    fn a_bridge_cancel_key_acts_at_once_and_discards_held_text() {
+        let registry = SessionRegistry::new();
+        registry.open(SessionKind::Snippet, 1, None).unwrap();
+        typed(&registry, "secret");
+        assert_eq!(
+            registry.bridge_key(key(300, 0, BridgeKey::Cancel)).unwrap(),
+            KeyOutcome::Cancelled
+        );
+        assert!(registry.summary().is_none());
+        assert_eq!(registry.bridge_pending(), 0);
+    }
+
+    #[test]
+    fn bridge_keys_from_before_the_session_opened_are_stale() {
+        let registry = SessionRegistry::new();
+        // No session at all.
+        assert!(
+            registry
+                .bridge_key(key(1, 0, BridgeKey::Char('a')))
+                .is_err()
+        );
+
+        let id = registry.open(SessionKind::Snippet, 1, None).unwrap();
+        for stale in [BridgeKey::Char('a'), BridgeKey::Cancel] {
+            let error = registry
+                .bridge_key(BridgeEvent {
+                    pid: 2,
+                    stamp_ns: 1,
+                    tag: None,
+                    key: stale,
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("stale"));
+        }
+        // The stale cancel did not end the live session.
+        let summary = registry.summary().unwrap();
+        assert_eq!(summary.id, id);
+        assert_eq!(summary.bridge.stale, 2);
+    }
+
+    #[test]
+    fn bridge_input_never_reaches_status_as_text() {
+        let registry = SessionRegistry::new();
+        registry.open(SessionKind::Snippet, 1, None).unwrap();
+        typed(&registry, "do-not-log-this");
+        registry.bridge_flush(u64::MAX);
+        let summary = serde_json::to_string(&registry.summary().unwrap()).unwrap();
+        assert!(!summary.contains("do-not-log-this"));
     }
 }

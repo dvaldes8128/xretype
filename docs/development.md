@@ -20,6 +20,9 @@ The recipes are grouped by intent:
   `completions-check`.
 - Example and configuration verification: `examples-check`,
   `automations-check`, `xremap-preview`, `xremap-check`, and `schema`.
+- Key bridge release gate: `session-stress` (synthetic, runs in CI) and
+  `xremap-bridge-check` (real xremap, run by hand; see
+  [xremap integration](xremap-integration.md#session-mode-key-bridge)).
 - Explicit state changes: `schema-generate`, `xremap-generate`,
   `install-binaries`, `install-examples`, `install-service`, `install`, and
   `deploy-local`.
@@ -77,12 +80,13 @@ work, name any required migration, and report the exact validation performed.
 
 ## Repository layout
 
-The crate builds a shared library plus two binaries:
+The crate builds a shared library plus three binaries:
 
 ```text
 src/
 ├── main.rs                 xretype CLI entry point
 ├── bin/xretyped.rs         daemon entry point and Wayland startup recovery
+├── bin/xretype-key.rs      lightweight key client launched by xremap
 ├── cli.rs                  clap command definitions
 ├── config.rs               strict TOML configuration
 ├── actions/                primitive action model and executor

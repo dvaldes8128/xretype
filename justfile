@@ -102,6 +102,11 @@ examples-check:
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap layouts
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap generate
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap generate --check
+    grep -q 'name: XReType Session' "$fixture_root/xremap/config.yml"
+    # Let a real xremap validate the generated configuration when it is installed.
+    if command -v xremap > /dev/null; then
+        xremap --validate-config "$fixture_root/xremap/config.yml"
+    fi
     if grep -Eq 'person@example|555 0100|Example Company|100 Example Avenue' "$fixture_root/xremap/config.yml"; then
         echo "generated xremap configuration contains a personal-information value" >&2
         exit 1
@@ -118,6 +123,16 @@ examples-check:
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- validate
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- catalog list --kind snippet --json > "$fixture_root/snippets.json"
     grep -q '"id": "snippet:signoff"' "$fixture_root/snippets.json"
+
+# The key bridge release gate: launch key clients the way xremap does against a
+# throwaway daemon and fail if any key is lost, duplicated, or reordered.
+session-stress keys="2000":
+    bash scripts/session-stress.sh {{ keys }}
+
+# Run the same gate through a real xremap and a virtual F13-F24 keyboard. Needs
+# xremap and access to /dev/uinput, so it is not part of `check`.
+xremap-bridge-check *args:
+    python3 -B scripts/xremap-bridge-check.py {{ args }}
 
 # Run every local verification used before merging.
 check: format-check test lint docs-check examples-check completions-check
