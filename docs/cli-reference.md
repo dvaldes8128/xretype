@@ -130,6 +130,43 @@ whitespace.
 
 See [Workflows](workflows.md) for the complete schema.
 
+## Catalog and redacted workflow explanations
+
+Build a metadata-only catalog from the configured workflows, xremap layouts,
+and personal-information JSON structure:
+
+```bash
+xretype catalog list
+xretype catalog list --kind workflow
+xretype catalog list --kind layout --json
+xretype catalog describe workflow:delayed-paste
+xretype catalog describe 'info:/Contact/Email' --json
+```
+
+Catalog IDs are stable and namespaced:
+
+- `workflow:NAME` identifies a version 1 workflow.
+- `layout:LAYOUT-ID:KEY` identifies one layout entry.
+- `info:/PATH/TO/FIELD` identifies a scalar personal-information path. The
+  path uses JSON Pointer escaping, so `~` becomes `~0` and `/` becomes `~1`.
+
+The catalog contains labels, summaries, kinds, and source locations. It never
+loads personal-information values into an entry. Missing optional source files
+produce no entries for that kind; malformed source files remain errors.
+
+Explain a workflow's parameter contract, action shapes, permission classes,
+and sensitivity without printing literals, bound parameters, or default
+values:
+
+```bash
+xretype explain workflow:delayed-paste
+xretype explain workflow:delayed-paste --json
+```
+
+Human-readable output marks every carried value as `<redacted>`. JSON output
+uses the same redacted model and is suitable for tools. `explain` accepts only
+`workflow:` IDs in this release.
+
 ## Machine-readable schemas
 
 ```bash

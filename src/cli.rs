@@ -44,6 +44,10 @@ pub enum Command {
     Overlay(OverlayArgs),
     /// Run a named workflow from automations.yml.
     Run(RunArgs),
+    /// Inspect discoverable workflows, layout entries, and personal-information paths.
+    Catalog(CatalogArgs),
+    /// Explain a workflow without revealing its values.
+    Explain(ExplainArgs),
     /// Parse and validate the automation file without executing it.
     Validate,
     /// Print a machine-readable JSON Schema for a configuration file.
@@ -59,6 +63,58 @@ pub enum Command {
     /// Internal native overlay renderer.
     #[command(name = "overlay-host", hide = true)]
     OverlayHost(OverlayHostArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CatalogArgs {
+    #[command(subcommand)]
+    pub command: CatalogCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CatalogCommand {
+    /// List catalog metadata.
+    List(CatalogListArgs),
+    /// Describe one catalog entry by its stable ID.
+    Describe(CatalogDescribeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CatalogListArgs {
+    /// Restrict results to one catalog kind.
+    #[arg(long, value_enum)]
+    pub kind: Option<CatalogKindArg>,
+
+    /// Emit a JSON array instead of human-readable rows.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CatalogDescribeArgs {
+    /// Stable namespaced catalog ID.
+    pub id: String,
+
+    /// Emit a JSON object instead of labeled fields.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// Workflow catalog ID, such as workflow:delayed-paste.
+    pub id: String,
+
+    /// Emit a JSON object instead of labeled fields.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CatalogKindArg {
+    Workflow,
+    Layout,
+    Info,
 }
 
 #[derive(Debug, Args)]
@@ -300,7 +356,7 @@ pub enum OverlayViewArg {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Command, OverlayCommand, OverlayViewArg};
+    use super::{CatalogCommand, CatalogKindArg, Cli, Command, OverlayCommand, OverlayViewArg};
 
     #[test]
     fn clap_definition_is_valid() {
@@ -321,6 +377,21 @@ mod tests {
             panic!("expected paste command");
         };
         assert!(args.public);
+    }
+
+    #[test]
+    fn parses_catalog_filter_and_json_output() {
+        let cli =
+            Cli::try_parse_from(["xretype", "catalog", "list", "--kind", "workflow", "--json"])
+                .unwrap();
+        let Command::Catalog(args) = cli.command else {
+            panic!("expected catalog command");
+        };
+        let CatalogCommand::List(args) = args.command else {
+            panic!("expected catalog list command");
+        };
+        assert!(matches!(args.kind, Some(CatalogKindArg::Workflow)));
+        assert!(args.json);
     }
 
     #[test]

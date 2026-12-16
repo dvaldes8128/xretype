@@ -219,6 +219,16 @@ impl WorkflowRegistry {
         self.workflows.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &WorkflowDefinition)> {
+        self.workflows
+            .iter()
+            .map(|(name, definition)| (name.as_str(), definition))
+    }
+
+    pub fn get(&self, name: &str) -> Option<&WorkflowDefinition> {
+        self.workflows.get(name)
+    }
+
     pub fn execute_strings(
         &self,
         name: &str,

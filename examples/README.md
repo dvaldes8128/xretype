@@ -44,6 +44,14 @@ xretype xremap generate --dry-run
 xretype xremap generate
 ```
 
+Inspect the same sources without revealing personal values:
+
+```bash
+xretype catalog list
+xretype catalog describe 'info:/Contact/Email'
+xretype explain workflow:delayed-paste
+```
+
 The checked-in `xremap/config.yml` contains empty generated regions. Running the
 generator fills them and creates `config.yml.bak` with the original skeleton.
 

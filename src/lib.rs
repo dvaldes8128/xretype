@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod automation;
+pub mod catalog;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
@@ -21,7 +22,11 @@ use clap_complete::generate;
 use crate::{
     actions::{Action, Runtime},
     automation::WorkflowRegistry,
-    cli::{Cli, Command, DaemonCommand, OverlayCommand, XremapCommand, XremapSection},
+    catalog::{Catalog, CatalogEntry, CatalogKind, WorkflowExplanation},
+    cli::{
+        CatalogCommand, CatalogKindArg, Cli, Command, DaemonCommand, OverlayCommand, XremapCommand,
+        XremapSection,
+    },
     clipboard::Sensitivity,
     config::Config,
     visual::{Notification, OverlayOperation, OverlayRequest, OverlayView},
@@ -79,6 +84,40 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
         Command::Validate => {
             let registry = WorkflowRegistry::load(&config.automation_file())?;
             println!("valid: {} workflow(s)", registry.workflow_count());
+            Ok(())
+        }
+        Command::Catalog(args) => {
+            let catalog = Catalog::load(&config)?;
+            match args.command {
+                CatalogCommand::List(args) => {
+                    let kind = args.kind.map(catalog_kind);
+                    let entries = catalog.list(kind).collect::<Vec<_>>();
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        for entry in entries {
+                            print_catalog_entry(entry);
+                        }
+                    }
+                }
+                CatalogCommand::Describe(args) => {
+                    let entry = catalog.describe(&args.id)?;
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(entry)?);
+                    } else {
+                        print_catalog_description(entry);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Explain(args) => {
+            let explanation = Catalog::load(&config)?.explain_workflow(&args.id)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&explanation)?);
+            } else {
+                print_workflow_explanation(&explanation);
+            }
             Ok(())
         }
         Command::Daemon(args) => {
@@ -151,6 +190,73 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
     }
 }
 
+fn catalog_kind(kind: CatalogKindArg) -> CatalogKind {
+    match kind {
+        CatalogKindArg::Workflow => CatalogKind::Workflow,
+        CatalogKindArg::Layout => CatalogKind::Layout,
+        CatalogKindArg::Info => CatalogKind::Info,
+    }
+}
+
+fn print_catalog_entry(entry: &CatalogEntry) {
+    println!(
+        "{}\t{}\t{}\t{}",
+        one_line(&entry.id),
+        entry.kind,
+        one_line(&entry.label),
+        one_line(&entry.summary)
+    );
+}
+
+fn print_catalog_description(entry: &CatalogEntry) {
+    println!("id: {}", entry.id);
+    println!("kind: {}", entry.kind);
+    println!("label: {}", one_line(&entry.label));
+    println!("summary: {}", one_line(&entry.summary));
+    println!("source: {}", entry.source.path.display());
+    println!("location: {}", entry.source.locator);
+}
+
+fn print_workflow_explanation(explanation: &WorkflowExplanation) {
+    println!("id: {}", explanation.id);
+    println!("summary: {}", one_line(&explanation.summary));
+    println!("source: {}", explanation.source.path.display());
+    println!("location: {}", explanation.source.locator);
+    println!("parameters:");
+    if explanation.parameters.is_empty() {
+        println!("  none");
+    } else {
+        for parameter in &explanation.parameters {
+            println!(
+                "  {}: type={}, required={}, default={}",
+                parameter.name,
+                parameter.kind,
+                parameter.required,
+                parameter.default.unwrap_or("none")
+            );
+        }
+    }
+    println!("actions:");
+    for action in &explanation.actions {
+        println!(
+            "  {}. {}  sensitivity={}  permissions={}  shape={}",
+            action.position,
+            action.action,
+            action.sensitivity,
+            if action.permissions.is_empty() {
+                "none".to_owned()
+            } else {
+                action.permissions.join(",")
+            },
+            action.shape
+        );
+    }
+}
+
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn print_status(status: &daemon::DaemonStatus) {
     println!("xretyped {} (pid {})", status.version, status.pid);
     println!(
@@ -220,6 +326,8 @@ fn command_to_action(command: Command) -> Result<Action> {
             Ok(Action::Overlay(request))
         }
         Command::Run(_)
+        | Command::Catalog(_)
+        | Command::Explain(_)
         | Command::Validate
         | Command::Schema(_)
         | Command::Doctor

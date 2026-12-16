@@ -70,6 +70,8 @@ xretype type "hello world"
 printf 'hello from stdin\n' | xretype paste --stdin
 xretype info Contact Email
 xretype run delayed-paste --param text='hello' --param delay-ms=50
+xretype catalog list --kind workflow
+xretype explain workflow:delayed-paste
 
 xretype --standalone notify "running without the daemon"
 ```

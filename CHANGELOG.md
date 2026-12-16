@@ -13,6 +13,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - A documented semantic-versioning policy and release-notes template.
 - Machine-readable JSON Schemas for configuration and workflows.
 - `doctor` diagnostics for the local Wayland session, configuration, and daemon.
+- A metadata-only catalog for workflows, layout entries, and personal-data
+  paths, plus redacted workflow explanations in human-readable and JSON forms.
 
 ### Fixed
 

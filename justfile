@@ -81,11 +81,21 @@ examples-check:
     cp examples/xremap/templates/xremap_layouts_block.tmpl "$fixture_root/xremap/templates/xremap_layouts_block.tmpl"
     cp examples/xremap/templates/xremap_personal_info_block.tmpl "$fixture_root/xremap/templates/xremap_personal_info_block.tmpl"
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- validate
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- catalog list --json > "$fixture_root/catalog.json"
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- catalog describe 'info:/Contact/Email' --json > "$fixture_root/info-entry.json"
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- explain workflow:delayed-paste --json > "$fixture_root/workflow-explanation.json"
+    grep -q '"id": "workflow:delayed-paste"' "$fixture_root/catalog.json"
+    grep -q '"id": "layout:logic:a"' "$fixture_root/catalog.json"
+    grep -q '"id": "info:/Contact/Email"' "$fixture_root/catalog.json"
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap layouts
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap generate
     XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- xremap generate --check
     if grep -Eq 'person@example|555 0100|Example Company|100 Example Avenue' "$fixture_root/xremap/config.yml"; then
         echo "generated xremap configuration contains a personal-information value" >&2
+        exit 1
+    fi
+    if grep -Eq 'person@example|555 0100|Example Company|100 Example Avenue' "$fixture_root/catalog.json" "$fixture_root/info-entry.json" "$fixture_root/workflow-explanation.json"; then
+        echo "catalog inspection output contains a personal-information value" >&2
         exit 1
     fi
 
