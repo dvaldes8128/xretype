@@ -34,13 +34,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Optional pacing for screen recordings. Set DEMO_PACE to a number of seconds
+# to pause after each banner and command; it defaults to no pause so `just
+# demo` stays fast.
+pace() {
+    local seconds="${DEMO_PACE:-0}"
+    if [[ "$seconds" != "0" ]]; then
+        sleep "$seconds"
+    fi
+}
+
 banner() {
     printf '\n\033[1;36m== %s ==\033[0m\n' "$*"
+    pace
 }
 
 step() {
     printf '\033[1;32m$ %s\033[0m\n' "$*"
     "$@"
+    pace
 }
 
 banner "Building the working-tree binaries"

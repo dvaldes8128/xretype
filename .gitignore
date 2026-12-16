@@ -3,3 +3,8 @@
 *.swp
 *.swo
 .DS_Store
+
+# Rendered demo media is regenerable from the committed asciicast with
+# `just demo-video`; keep the heavy binaries out of history.
+/demo/*.gif
+/demo/*.mp4

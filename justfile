@@ -11,6 +11,11 @@ default:
 demo:
     bash scripts/demo.sh
 
+# Record the demo into demo/xretype-demo.{cast,gif,mp4}. Needs asciinema, agg,
+# and ffmpeg.
+demo-video:
+    bash scripts/record-demo.sh
+
 # Build the debug binaries.
 build:
     cargo build
