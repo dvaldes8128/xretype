@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     xremap::{Layout, display_symbol, load_layouts},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CatalogKind {
     Workflow,
@@ -35,13 +35,13 @@ impl fmt::Display for CatalogKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLocation {
     pub path: PathBuf,
     pub locator: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
     pub id: String,
     pub label: String,
@@ -50,16 +50,16 @@ pub struct CatalogEntry {
     pub source: SourceLocation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParameterExplanation {
     pub name: String,
     #[serde(rename = "type")]
-    pub kind: &'static str,
+    pub kind: String,
     pub required: bool,
-    pub default: Option<&'static str>,
+    pub default: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SensitivityClass {
     None,
@@ -79,16 +79,16 @@ impl fmt::Display for SensitivityClass {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionExplanation {
     pub position: usize,
-    pub action: &'static str,
+    pub action: String,
     pub shape: String,
-    pub permissions: Vec<&'static str>,
+    pub permissions: Vec<String>,
     pub sensitivity: SensitivityClass,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowExplanation {
     pub id: String,
     pub label: String,
@@ -302,9 +302,9 @@ fn explain_parameters(definition: &WorkflowDefinition) -> Vec<ParameterExplanati
         .iter()
         .map(|(name, parameter)| ParameterExplanation {
             name: name.clone(),
-            kind: parameter_type(parameter.kind),
+            kind: parameter_type(parameter.kind).to_owned(),
             required: parameter.default.is_none(),
-            default: parameter.default.as_ref().map(|_| "<redacted>"),
+            default: parameter.default.as_ref().map(|_| "<redacted>".to_owned()),
         })
         .collect()
 }
@@ -403,9 +403,9 @@ fn explain_action(position: usize, action: &ActionSpec) -> ActionExplanation {
 
     ActionExplanation {
         position,
-        action: name,
+        action: name.to_owned(),
         shape,
-        permissions,
+        permissions: permissions.into_iter().map(str::to_owned).collect(),
         sensitivity,
     }
 }

@@ -15,6 +15,13 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - `doctor` diagnostics for the local Wayland session, configuration, and daemon.
 - A metadata-only catalog for workflows, layout entries, and personal-data
   paths, plus redacted workflow explanations in human-readable and JSON forms.
+- Daemon IPC for catalog queries, job cancellation, and a structured status
+  that reports the protocol version, the reserved interactive session, and
+  live asynchronous jobs. `catalog` and `explain` use the running daemon when
+  available and fall back to a local read otherwise.
+- An asynchronous single-shot action policy: read-only and control requests
+  run off the serialized input worker with per-job deadlines, cancellation,
+  and stale-result discard, so long work never delays queued input.
 
 ### Fixed
 

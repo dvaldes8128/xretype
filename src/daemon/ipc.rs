@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
 };
@@ -9,9 +9,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::actions::Action;
+use crate::{
+    actions::Action,
+    catalog::{CatalogEntry, CatalogKind, WorkflowExplanation},
+    daemon::jobs::JobSummary,
+};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +33,34 @@ pub enum DaemonRequest {
     },
     Reload,
     Status,
+    /// Query the daemon's live metadata catalog. Served off the serialized
+    /// worker so it never delays queued input actions.
+    Catalog(CatalogQuery),
+    /// Request cancellation of an in-flight asynchronous job by its id.
+    Cancel {
+        job: u64,
+    },
+}
+
+impl DaemonRequest {
+    /// Whether this request must run on the serialized input worker because it
+    /// changes input or configuration state. Everything else is an
+    /// asynchronous single-shot request handled on the connection thread.
+    pub fn is_serialized_input(&self) -> bool {
+        matches!(
+            self,
+            DaemonRequest::Execute(_) | DaemonRequest::Run { .. } | DaemonRequest::Reload
+        )
+    }
+}
+
+/// A read-only query against the metadata catalog. It never carries or returns
+/// personal-information values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CatalogQuery {
+    List { kind: Option<CatalogKind> },
+    Describe { id: String },
+    Explain { id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,17 +73,29 @@ pub struct ResponseEnvelope {
 pub enum DaemonResponse {
     Done,
     Status(DaemonStatus),
+    CatalogEntries(Vec<CatalogEntry>),
+    CatalogEntry(CatalogEntry),
+    Explanation(WorkflowExplanation),
+    /// Whether a live job matched the cancellation request.
+    Cancelled(bool),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub version: String,
+    pub protocol_version: u32,
     pub pid: u32,
     pub config_generation: u64,
     pub workflow_count: usize,
     pub active_workflow: Option<String>,
     pub queue_depth: usize,
     pub active_overlay: Option<String>,
+    /// The id of the single active interactive session, reserved for the
+    /// palette and snippet sessions that land with the flagship release.
+    pub active_session: Option<String>,
+    /// Redacted summaries of asynchronous single-shot jobs currently running
+    /// off the serialized worker.
+    pub active_jobs: Vec<JobSummary>,
     pub last_reload_error: Option<String>,
 }
 
@@ -71,12 +115,35 @@ pub(crate) fn runtime_root() -> PathBuf {
 
 pub fn call(request: DaemonRequest) -> Result<DaemonResponse> {
     let path = socket_path();
-    let mut stream = UnixStream::connect(&path).with_context(|| {
+    let stream = UnixStream::connect(&path).with_context(|| {
         format!(
             "could not connect to xretyped at {}; start the user service or use --standalone",
             path.display()
         )
     })?;
+    exchange(stream, request)
+}
+
+/// Like [`call`], but return `Ok(None)` when the daemon is not running so a
+/// caller can transparently fall back to a local, daemon-independent path.
+pub fn try_call(request: DaemonRequest) -> Result<Option<DaemonResponse>> {
+    let path = socket_path();
+    match UnixStream::connect(&path) {
+        Ok(stream) => exchange(stream, request).map(Some),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("could not connect to xretyped at {}", path.display())),
+    }
+}
+
+fn exchange(mut stream: UnixStream, request: DaemonRequest) -> Result<DaemonResponse> {
     write_envelope(
         &mut stream,
         &RequestEnvelope {
@@ -95,8 +162,34 @@ pub fn call(request: DaemonRequest) -> Result<DaemonResponse> {
     response.result.map_err(anyhow::Error::msg)
 }
 
-pub(crate) fn read_request(stream: &mut UnixStream) -> Result<RequestEnvelope> {
-    read_json_line(stream)
+/// A request read from a connection, or a protocol-version mismatch detected
+/// before the request body is interpreted.
+pub(crate) enum IncomingRequest {
+    Request(DaemonRequest),
+    VersionMismatch(u32),
+}
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
+
+pub(crate) fn read_request(stream: &mut UnixStream) -> Result<IncomingRequest> {
+    classify_request(&read_line(stream)?)
+}
+
+/// Check the protocol version before decoding the request body, so a version
+/// mismatch is reported explicitly even when the body carries a request type
+/// this version does not recognize.
+fn classify_request(line: &str) -> Result<IncomingRequest> {
+    let probe: VersionProbe =
+        serde_json::from_str(line).context("could not decode daemon message")?;
+    if probe.version != PROTOCOL_VERSION {
+        return Ok(IncomingRequest::VersionMismatch(probe.version));
+    }
+    let envelope: RequestEnvelope =
+        serde_json::from_str(line).context("could not decode daemon message")?;
+    Ok(IncomingRequest::Request(envelope.request))
 }
 
 pub(crate) fn write_response(stream: &mut UnixStream, response: &ResponseEnvelope) -> Result<()> {
@@ -111,24 +204,49 @@ fn write_envelope<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()
     stream.flush().context("could not flush daemon message")
 }
 
-fn read_json_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> {
+fn read_line(stream: &mut UnixStream) -> Result<String> {
     let mut line = String::new();
     let mut reader = BufReader::new(stream.take(MAX_MESSAGE_BYTES));
     let bytes = reader
         .read_line(&mut line)
         .context("could not read daemon message")?;
     if bytes == 0 {
-        bail!("daemon closed the connection without a response");
+        bail!("daemon closed the connection without a message");
     }
     if bytes as u64 >= MAX_MESSAGE_BYTES {
         bail!("daemon message exceeds the 1 MiB limit");
     }
-    serde_json::from_str(&line).context("could not decode daemon message")
+    Ok(line)
+}
+
+fn read_json_line<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> {
+    serde_json::from_str(&read_line(stream)?).context("could not decode daemon message")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DaemonRequest, PROTOCOL_VERSION, RequestEnvelope};
+    use super::{
+        CatalogQuery, DaemonRequest, IncomingRequest, PROTOCOL_VERSION, RequestEnvelope,
+        classify_request,
+    };
+
+    #[test]
+    fn an_older_protocol_version_is_detected_before_the_body() {
+        let line = r#"{"version":0,"request":{"Status":null}}"#;
+        match classify_request(line).unwrap() {
+            IncomingRequest::VersionMismatch(version) => assert_eq!(version, 0),
+            IncomingRequest::Request(_) => panic!("expected a version mismatch"),
+        }
+    }
+
+    #[test]
+    fn a_matching_protocol_version_decodes_the_request() {
+        let line = format!(r#"{{"version":{PROTOCOL_VERSION},"request":{{"Status":null}}}}"#);
+        match classify_request(&line).unwrap() {
+            IncomingRequest::Request(request) => assert!(!request.is_serialized_input()),
+            IncomingRequest::VersionMismatch(_) => panic!("expected a decoded request"),
+        }
+    }
 
     #[test]
     fn protocol_round_trips_without_sensitive_debug_output_requirement() {
@@ -144,5 +262,34 @@ mod tests {
         let encoded = serde_json::to_string(&envelope).unwrap();
         let decoded: RequestEnvelope = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.version, PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn catalog_and_cancel_round_trip_and_stay_off_the_worker() {
+        for request in [
+            DaemonRequest::Catalog(CatalogQuery::List { kind: None }),
+            DaemonRequest::Catalog(CatalogQuery::Describe {
+                id: "workflow:hello".to_owned(),
+            }),
+            DaemonRequest::Cancel { job: 1 },
+            DaemonRequest::Status,
+        ] {
+            assert!(!request.is_serialized_input());
+            let encoded = serde_json::to_string(&request).unwrap();
+            let decoded: DaemonRequest = serde_json::from_str(&encoded).unwrap();
+            assert!(!decoded.is_serialized_input());
+        }
+    }
+
+    #[test]
+    fn input_and_configuration_requests_stay_serialized() {
+        assert!(DaemonRequest::Reload.is_serialized_input());
+        assert!(
+            DaemonRequest::Run {
+                workflow: "w".to_owned(),
+                parameters: Default::default(),
+            }
+            .is_serialized_input()
+        );
     }
 }

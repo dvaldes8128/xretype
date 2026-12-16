@@ -20,12 +20,21 @@ use notify::{RecursiveMode, Watcher};
 use crate::{
     actions::Runtime,
     automation::WorkflowRegistry,
+    catalog::Catalog,
     config::Config,
-    daemon::ipc::{
-        DaemonRequest, DaemonResponse, DaemonStatus, PROTOCOL_VERSION, ResponseEnvelope,
-        read_request, runtime_root, write_response,
+    daemon::{
+        ipc::{
+            CatalogQuery, DaemonRequest, DaemonResponse, DaemonStatus, IncomingRequest,
+            PROTOCOL_VERSION, ResponseEnvelope, read_request, runtime_root, write_response,
+        },
+        jobs::{CancelToken, JobKind, JobRegistry},
     },
 };
+
+/// Upper bound on a single off-worker catalog query, after which its result is
+/// discarded. Catalog loads are bounded by local files, but every asynchronous
+/// single-shot request carries a deadline under the same policy.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Job {
     Request {
@@ -33,6 +42,14 @@ enum Job {
         response: Sender<std::result::Result<DaemonResponse, String>>,
     },
     Reload,
+}
+
+/// Shared state handed to every connection thread.
+struct ConnectionContext {
+    config: Arc<Config>,
+    status: Arc<Mutex<DaemonStatus>>,
+    jobs: Arc<JobRegistry>,
+    worker: Sender<Job>,
 }
 
 struct SocketGuard(PathBuf);
@@ -54,18 +71,21 @@ pub fn serve(config: Config) -> Result<()> {
         .context("could not protect daemon socket")?;
     let _socket_guard = SocketGuard(socket);
 
+    let config = Arc::new(config);
     let automation_path = config.automation_file();
     let registry = WorkflowRegistry::load(&automation_path)?;
     let status = Arc::new(Mutex::new(DaemonStatus {
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: PROTOCOL_VERSION,
         pid: std::process::id(),
         config_generation: 1,
         workflow_count: registry.workflow_count(),
         ..DaemonStatus::default()
     }));
+    let jobs = Arc::new(JobRegistry::new());
     let (job_tx, job_rx) = mpsc::channel();
     spawn_worker(
-        config,
+        (*config).clone(),
         automation_path.clone(),
         registry,
         job_rx,
@@ -76,9 +96,13 @@ pub fn serve(config: Config) -> Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let tx = job_tx.clone();
-                let status = Arc::clone(&status);
-                thread::spawn(move || handle_connection(stream, tx, status));
+                let context = ConnectionContext {
+                    config: Arc::clone(&config),
+                    status: Arc::clone(&status),
+                    jobs: Arc::clone(&jobs),
+                    worker: job_tx.clone(),
+                };
+                thread::spawn(move || handle_connection(stream, context));
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error).context("daemon socket accept failed"),
@@ -87,28 +111,11 @@ pub fn serve(config: Config) -> Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut stream: UnixStream, jobs: Sender<Job>, status: Arc<Mutex<DaemonStatus>>) {
+fn handle_connection(mut stream: UnixStream, context: ConnectionContext) {
     let response = match read_request(&mut stream) {
-        Ok(envelope) if envelope.version == PROTOCOL_VERSION => {
-            let (response_tx, response_rx) = mpsc::channel();
-            status.lock().expect("status mutex poisoned").queue_depth += 1;
-            if jobs
-                .send(Job::Request {
-                    request: envelope.request,
-                    response: response_tx,
-                })
-                .is_err()
-            {
-                Err("xretyped execution worker stopped".to_owned())
-            } else {
-                response_rx
-                    .recv()
-                    .unwrap_or_else(|_| Err("xretyped execution worker stopped".to_owned()))
-            }
-        }
-        Ok(envelope) => Err(format!(
-            "protocol version mismatch: client {}, server {}",
-            envelope.version, PROTOCOL_VERSION
+        Ok(IncomingRequest::Request(request)) => dispatch_request(request, &context),
+        Ok(IncomingRequest::VersionMismatch(version)) => Err(format!(
+            "protocol version mismatch: client {version}, server {PROTOCOL_VERSION}"
         )),
         Err(error) => Err(format!("invalid daemon request: {error:#}")),
     };
@@ -119,6 +126,106 @@ fn handle_connection(mut stream: UnixStream, jobs: Sender<Job>, status: Arc<Mute
             result: response,
         },
     );
+}
+
+/// Route serialized input and configuration requests to the worker queue, and
+/// handle asynchronous single-shot requests on this connection thread so they
+/// never delay queued input actions.
+fn dispatch_request(
+    request: DaemonRequest,
+    context: &ConnectionContext,
+) -> std::result::Result<DaemonResponse, String> {
+    if request.is_serialized_input() {
+        run_on_worker(request, context)
+    } else {
+        handle_offworker(request, context)
+    }
+}
+
+fn run_on_worker(
+    request: DaemonRequest,
+    context: &ConnectionContext,
+) -> std::result::Result<DaemonResponse, String> {
+    let (response_tx, response_rx) = mpsc::channel();
+    context
+        .status
+        .lock()
+        .expect("status mutex poisoned")
+        .queue_depth += 1;
+    if context
+        .worker
+        .send(Job::Request {
+            request,
+            response: response_tx,
+        })
+        .is_err()
+    {
+        return Err("xretyped execution worker stopped".to_owned());
+    }
+    response_rx
+        .recv()
+        .unwrap_or_else(|_| Err("xretyped execution worker stopped".to_owned()))
+}
+
+fn handle_offworker(
+    request: DaemonRequest,
+    context: &ConnectionContext,
+) -> std::result::Result<DaemonResponse, String> {
+    match request {
+        DaemonRequest::Status => {
+            let mut snapshot = context
+                .status
+                .lock()
+                .expect("status mutex poisoned")
+                .clone();
+            snapshot.active_overlay = crate::visual::active_overlay_name();
+            snapshot.active_jobs = context.jobs.snapshot();
+            Ok(DaemonResponse::Status(snapshot))
+        }
+        DaemonRequest::Cancel { job } => Ok(DaemonResponse::Cancelled(context.jobs.cancel(job))),
+        DaemonRequest::Catalog(query) => run_catalog_query(query, context),
+        // Serialized requests are routed to the worker before reaching here.
+        DaemonRequest::Execute(_) | DaemonRequest::Run { .. } | DaemonRequest::Reload => {
+            Err("request must run on the serialized worker".to_owned())
+        }
+    }
+}
+
+fn run_catalog_query(
+    query: CatalogQuery,
+    context: &ConnectionContext,
+) -> std::result::Result<DaemonResponse, String> {
+    let guard = context.jobs.begin(JobKind::Catalog, Some(CATALOG_TIMEOUT));
+    let token = guard.token().clone();
+    let response = build_catalog_response(query, &context.config, &token)?;
+    // Discard the result if the job was cancelled or timed out while loading.
+    token
+        .deliver(response)
+        .map_err(|discard| discard.message().to_owned())
+}
+
+fn build_catalog_response(
+    query: CatalogQuery,
+    config: &Config,
+    token: &CancelToken,
+) -> std::result::Result<DaemonResponse, String> {
+    if let Some(discard) = token.state() {
+        return Err(discard.message().to_owned());
+    }
+    let catalog = Catalog::load(config).map_err(|error| format!("{error:#}"))?;
+    match query {
+        CatalogQuery::List { kind } => Ok(DaemonResponse::CatalogEntries(
+            catalog.list(kind).cloned().collect(),
+        )),
+        CatalogQuery::Describe { id } => catalog
+            .describe(&id)
+            .map(|entry| DaemonResponse::CatalogEntry(entry.clone()))
+            .map_err(|error| format!("{error:#}")),
+        CatalogQuery::Explain { id } => catalog
+            .explain_workflow(&id)
+            .map(DaemonResponse::Explanation)
+            .map_err(|error| format!("{error:#}")),
+    }
 }
 
 fn spawn_worker(
@@ -161,12 +268,11 @@ fn spawn_worker(
                                 None => Ok(DaemonResponse::Done),
                             }
                         }
-                        DaemonRequest::Status => {
-                            let mut snapshot =
-                                status.lock().expect("status mutex poisoned").clone();
-                            snapshot.active_overlay = crate::visual::active_overlay_name();
-                            Ok(DaemonResponse::Status(snapshot))
-                        }
+                        DaemonRequest::Status
+                        | DaemonRequest::Catalog(_)
+                        | DaemonRequest::Cancel { .. } => Err(anyhow::anyhow!(
+                            "request must be handled off the serialized worker"
+                        )),
                     }
                     .map_err(|error| format!("{error:#}"));
                     status
@@ -286,7 +392,30 @@ mod tests {
         event::{AccessKind, ModifyKind},
     };
 
-    use super::{ensure_private_directory, event_changes_target};
+    use crate::{
+        config::Config,
+        daemon::{
+            ipc::CatalogQuery,
+            jobs::{JobKind, JobRegistry},
+        },
+    };
+
+    use super::{build_catalog_response, ensure_private_directory, event_changes_target};
+
+    #[test]
+    fn a_cancelled_catalog_query_is_discarded_before_loading() {
+        let registry = JobRegistry::new();
+        let guard = registry.begin(JobKind::Catalog, None);
+        let id = registry.snapshot()[0].id;
+        assert!(registry.cancel(id));
+        let token = guard.token().clone();
+        let result = build_catalog_response(
+            CatalogQuery::List { kind: None },
+            &Config::default(),
+            &token,
+        );
+        assert_eq!(result.unwrap_err(), "request cancelled");
+    }
 
     #[test]
     fn runtime_directory_is_user_only() {

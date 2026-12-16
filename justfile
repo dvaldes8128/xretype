@@ -72,7 +72,10 @@ examples-check:
     set -euo pipefail
     fixture_root="$(mktemp -d /tmp/xretype-examples-XXXXXX)"
     trap 'rm -r -- "$fixture_root"' EXIT
-    mkdir -p "$fixture_root/xretype" "$fixture_root/xremap/layouts" "$fixture_root/xremap/templates"
+    # Isolate the runtime directory so catalog queries exercise the local
+    # fallback instead of contacting a developer's running xretyped.
+    export XDG_RUNTIME_DIR="$fixture_root/run"
+    mkdir -p "$fixture_root/xretype" "$fixture_root/xremap/layouts" "$fixture_root/xremap/templates" "$fixture_root/run"
     cp examples/config.toml "$fixture_root/xretype/config.toml"
     cp examples/automations.yml "$fixture_root/xretype/automations.yml"
     cp examples/personal_info.json "$fixture_root/personal_info.json"

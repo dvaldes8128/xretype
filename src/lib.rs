@@ -87,32 +87,31 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
             Ok(())
         }
         Command::Catalog(args) => {
-            let catalog = Catalog::load(&config)?;
             match args.command {
-                CatalogCommand::List(args) => {
-                    let kind = args.kind.map(catalog_kind);
-                    let entries = catalog.list(kind).collect::<Vec<_>>();
-                    if args.json {
+                CatalogCommand::List(list) => {
+                    let kind = list.kind.map(catalog_kind);
+                    let entries = catalog_entries(&config, standalone, kind)?;
+                    if list.json {
                         println!("{}", serde_json::to_string_pretty(&entries)?);
                     } else {
-                        for entry in entries {
+                        for entry in &entries {
                             print_catalog_entry(entry);
                         }
                     }
                 }
-                CatalogCommand::Describe(args) => {
-                    let entry = catalog.describe(&args.id)?;
-                    if args.json {
-                        println!("{}", serde_json::to_string_pretty(entry)?);
+                CatalogCommand::Describe(describe) => {
+                    let entry = catalog_describe(&config, standalone, &describe.id)?;
+                    if describe.json {
+                        println!("{}", serde_json::to_string_pretty(&entry)?);
                     } else {
-                        print_catalog_description(entry);
+                        print_catalog_description(&entry);
                     }
                 }
             }
             Ok(())
         }
         Command::Explain(args) => {
-            let explanation = Catalog::load(&config)?.explain_workflow(&args.id)?;
+            let explanation = catalog_explain(&config, standalone, &args.id)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&explanation)?);
             } else {
@@ -131,6 +130,7 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
             match daemon::call(request)? {
                 daemon::DaemonResponse::Done => println!("ok"),
                 daemon::DaemonResponse::Status(status) => print_status(&status),
+                _ => anyhow::bail!("xretyped returned an unexpected response"),
             }
             Ok(())
         }
@@ -198,6 +198,57 @@ fn catalog_kind(kind: CatalogKindArg) -> CatalogKind {
     }
 }
 
+// Catalog queries prefer the running daemon's live catalog and fall back to a
+// local, daemon-independent read when the service is not running. Both paths
+// read the same configuration and files, so the result is identical.
+
+fn catalog_entries(
+    config: &Config,
+    standalone: bool,
+    kind: Option<CatalogKind>,
+) -> Result<Vec<CatalogEntry>> {
+    if !standalone
+        && let Some(response) =
+            daemon::try_call(daemon::DaemonRequest::Catalog(daemon::CatalogQuery::List {
+                kind,
+            }))?
+    {
+        return match response {
+            daemon::DaemonResponse::CatalogEntries(entries) => Ok(entries),
+            _ => anyhow::bail!("xretyped returned an unexpected catalog response"),
+        };
+    }
+    Ok(Catalog::load(config)?.list(kind).cloned().collect())
+}
+
+fn catalog_describe(config: &Config, standalone: bool, id: &str) -> Result<CatalogEntry> {
+    if !standalone
+        && let Some(response) = daemon::try_call(daemon::DaemonRequest::Catalog(
+            daemon::CatalogQuery::Describe { id: id.to_owned() },
+        ))?
+    {
+        return match response {
+            daemon::DaemonResponse::CatalogEntry(entry) => Ok(entry),
+            _ => anyhow::bail!("xretyped returned an unexpected catalog response"),
+        };
+    }
+    Ok(Catalog::load(config)?.describe(id)?.clone())
+}
+
+fn catalog_explain(config: &Config, standalone: bool, id: &str) -> Result<WorkflowExplanation> {
+    if !standalone
+        && let Some(response) = daemon::try_call(daemon::DaemonRequest::Catalog(
+            daemon::CatalogQuery::Explain { id: id.to_owned() },
+        ))?
+    {
+        return match response {
+            daemon::DaemonResponse::Explanation(explanation) => Ok(explanation),
+            _ => anyhow::bail!("xretyped returned an unexpected catalog response"),
+        };
+    }
+    Catalog::load(config)?.explain_workflow(id)
+}
+
 fn print_catalog_entry(entry: &CatalogEntry) {
     println!(
         "{}\t{}\t{}\t{}",
@@ -232,7 +283,7 @@ fn print_workflow_explanation(explanation: &WorkflowExplanation) {
                 parameter.name,
                 parameter.kind,
                 parameter.required,
-                parameter.default.unwrap_or("none")
+                parameter.default.as_deref().unwrap_or("none")
             );
         }
     }
@@ -258,7 +309,10 @@ fn one_line(value: &str) -> String {
 }
 
 fn print_status(status: &daemon::DaemonStatus) {
-    println!("xretyped {} (pid {})", status.version, status.pid);
+    println!(
+        "xretyped {} (pid {}, protocol {})",
+        status.version, status.pid, status.protocol_version
+    );
     println!(
         "configuration generation: {} ({} workflows)",
         status.config_generation, status.workflow_count
@@ -269,9 +323,21 @@ fn print_status(status: &daemon::DaemonStatus) {
         status.active_workflow.as_deref().unwrap_or("none")
     );
     println!(
+        "active session: {}",
+        status.active_session.as_deref().unwrap_or("none")
+    );
+    println!(
         "active overlay: {}",
         status.active_overlay.as_deref().unwrap_or("none")
     );
+    if status.active_jobs.is_empty() {
+        println!("active jobs: none");
+    } else {
+        println!("active jobs:");
+        for job in &status.active_jobs {
+            println!("  #{} {} ({} ms)", job.id, job.kind, job.age_ms);
+        }
+    }
     if let Some(error) = &status.last_reload_error {
         println!("last reload error: {error}");
     }

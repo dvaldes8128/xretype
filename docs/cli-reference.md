@@ -167,6 +167,12 @@ Human-readable output marks every carried value as `<redacted>`. JSON output
 uses the same redacted model and is suitable for tools. `explain` accepts only
 `workflow:` IDs in this release.
 
+When xretyped is running, `catalog` and `explain` query its live catalog over
+the socket so results reflect the daemon's current configuration generation.
+When the daemon is not running they read the configured files directly, and
+`--standalone` always forces that local read. Both paths produce identical
+metadata.
+
 ## Machine-readable schemas
 
 ```bash
@@ -203,8 +209,16 @@ xretype daemon reload
 ```
 
 `status` displays runtime state without exposing action text or parameter
-values. `reload` immediately parses the configured workflow file and returns an
-error without replacing the current registry if parsing or validation fails.
+values. It reports the protocol version, configuration generation, queue depth,
+the active workflow and interactive session, the active overlay, and any
+asynchronous single-shot jobs currently running off the serialized worker.
+`status` and catalog queries are answered off that worker, so they stay
+responsive while a long action runs. `reload` immediately parses the configured
+workflow file and returns an error without replacing the current registry if
+parsing or validation fails.
+
+See [Daemon protocol](daemon-protocol.md) for the request classes, the
+asynchronous single-shot action policy, and cancellation.
 
 ## Diagnostics
 
