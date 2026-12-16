@@ -1,0 +1,43 @@
+version: 2
+
+# Version 2 is a superset of version 1: the same workflows, plus top-level
+# `snippets` and palette metadata. Version 1 files keep loading unchanged, and
+# `xretype migrate --to 2` only rewrites the version marker.
+
+palette:
+  title: xretype commands
+  placeholder: Search workflows, snippets, and symbols
+
+workflows:
+  announce:
+    description: Show a caller-provided desktop notification.
+    parameters:
+      message: { type: string }
+      timeout-ms: { type: integer, default: 2000 }
+    actions:
+      - action: notify
+        title: xretype example
+        body: { param: message }
+        timeout_ms: { param: timeout-ms }
+
+  delayed-paste:
+    description: Paste a caller-provided value after a configurable pause.
+    parameters:
+      text: { type: string }
+      delay-ms: { type: integer, default: 30 }
+      public: { type: boolean, default: false }
+    actions:
+      - action: sleep
+        milliseconds: { param: delay-ms }
+      - action: paste
+        text: { param: text }
+        public: { param: public }
+
+snippets:
+  signoff:
+    description: A short closing line.
+    body: "Best regards,\n$1"
+
+  link:
+    description: A Markdown link with the caret left in the text field.
+    body: "[${1:text}](${2:url})$0"

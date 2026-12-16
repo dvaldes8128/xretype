@@ -126,7 +126,20 @@ Repeat `--param NAME=VALUE` for multiple bindings. Duplicate and unknown names
 are errors. Integer and boolean strings are parsed according to the workflow's
 declared parameter type. Boolean true values are `true`, `1`, `yes`, and `on`;
 false values are `false`, `0`, `no`, and `off`, ignoring case and surrounding
-whitespace.
+whitespace. `validate` reports the document's schema version, workflow count,
+and snippet count.
+
+Migrate the automation file to the current schema version:
+
+```bash
+xretype migrate --to 2         # print the migrated document
+xretype migrate --to 2 --write # rewrite the automation file in place
+```
+
+Version 2 is a superset of version 1, so migration only rewrites the top-level
+`version` marker and preserves every comment and the existing layout. Migrating
+a document already at the target version prints it unchanged, so the command is
+idempotent. `--to` defaults to 2, the only available target.
 
 See [Workflows](workflows.md) for the complete schema.
 
@@ -138,6 +151,7 @@ and personal-information JSON structure:
 ```bash
 xretype catalog list
 xretype catalog list --kind workflow
+xretype catalog list --kind snippet
 xretype catalog list --kind layout --json
 xretype catalog describe workflow:delayed-paste
 xretype catalog describe 'info:/Contact/Email' --json
@@ -145,7 +159,10 @@ xretype catalog describe 'info:/Contact/Email' --json
 
 Catalog IDs are stable and namespaced:
 
-- `workflow:NAME` identifies a version 1 workflow.
+- `workflow:NAME` identifies a workflow.
+- `snippet:NAME` identifies a version 2 snippet. The entry carries only the
+  optional description; the snippet body is treated as sensitive and never
+  appears in the catalog.
 - `layout:LAYOUT-ID:KEY` identifies one layout entry.
 - `info:/PATH/TO/FIELD` identifies a scalar personal-information path. The
   path uses JSON Pointer escaping, so `~` becomes `~0` and `/` becomes `~1`.
@@ -177,13 +194,16 @@ metadata.
 
 ```bash
 xretype schema automations
+xretype schema automations-v2
 xretype schema config
 xretype schema --write
 ```
 
 `schema` prints the JSON Schema (draft 2020-12) for one configuration file.
-`automations` describes the version 1 workflow document and `config` describes
-`config.toml`. Redirect the output to a file and point an editor at it:
+`automations` describes the version 1 workflow document, `automations-v2`
+describes the version 2 document with snippets and palette metadata, and
+`config` describes `config.toml`. Redirect the output to a file and point an
+editor at it:
 
 ```bash
 xretype schema automations > ~/.config/xretype/automations.schema.json

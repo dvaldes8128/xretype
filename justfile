@@ -110,6 +110,14 @@ examples-check:
         echo "catalog inspection output contains a personal-information value" >&2
         exit 1
     fi
+    # Schema v2: the migration path from the v1 example, then the v2 example
+    # with its snippets and palette metadata.
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- migrate --to 2 > "$fixture_root/migrated.yml"
+    grep -q '^version: 2' "$fixture_root/migrated.yml"
+    cp examples/automations-v2.yml "$fixture_root/xretype/automations.yml"
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- validate
+    XDG_CONFIG_HOME="$fixture_root" cargo run --quiet -- catalog list --kind snippet --json > "$fixture_root/snippets.json"
+    grep -q '"id": "snippet:signoff"' "$fixture_root/snippets.json"
 
 # Run every local verification used before merging.
 check: format-check test lint docs-check examples-check completions-check

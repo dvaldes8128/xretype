@@ -21,7 +21,7 @@ use clap_complete::generate;
 
 use crate::{
     actions::{Action, Runtime},
-    automation::WorkflowRegistry,
+    automation::{WorkflowRegistry, migrate_document},
     catalog::{Catalog, CatalogEntry, CatalogKind, WorkflowExplanation},
     cli::{
         CatalogCommand, CatalogKindArg, Cli, Command, DaemonCommand, OverlayCommand, XremapCommand,
@@ -83,7 +83,32 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
         }
         Command::Validate => {
             let registry = WorkflowRegistry::load(&config.automation_file())?;
-            println!("valid: {} workflow(s)", registry.workflow_count());
+            println!(
+                "valid: version {}, {} workflow(s), {} snippet(s)",
+                registry.version(),
+                registry.workflow_count(),
+                registry.snippet_count()
+            );
+            Ok(())
+        }
+        Command::Migrate(args) => {
+            let path = config.automation_file();
+            let source = std::fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!("could not read automation file {}: {error}", path.display())
+            })?;
+            let migrated = migrate_document(&source, args.to)?;
+            if args.write {
+                if migrated == source {
+                    println!("{} is already at version {}", path.display(), args.to);
+                } else {
+                    std::fs::write(&path, &migrated).map_err(|error| {
+                        anyhow::anyhow!("could not write {}: {error}", path.display())
+                    })?;
+                    println!("migrated {} to version {}", path.display(), args.to);
+                }
+            } else {
+                print!("{migrated}");
+            }
             Ok(())
         }
         Command::Catalog(args) => {
@@ -193,6 +218,7 @@ fn dispatch(command: Command, standalone: bool, config: Config) -> Result<()> {
 fn catalog_kind(kind: CatalogKindArg) -> CatalogKind {
     match kind {
         CatalogKindArg::Workflow => CatalogKind::Workflow,
+        CatalogKindArg::Snippet => CatalogKind::Snippet,
         CatalogKindArg::Layout => CatalogKind::Layout,
         CatalogKindArg::Info => CatalogKind::Info,
     }
@@ -395,6 +421,7 @@ fn command_to_action(command: Command) -> Result<Action> {
         | Command::Catalog(_)
         | Command::Explain(_)
         | Command::Validate
+        | Command::Migrate(_)
         | Command::Schema(_)
         | Command::Doctor
         | Command::Completions(_)

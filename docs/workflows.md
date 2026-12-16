@@ -36,7 +36,9 @@ workflows: {}
 
 The schema mirrors the loader, which stays authoritative. It cannot express
 call cycles, parameter type matching against `run.with` argument types, or the
-maximum nesting depth, so run `xretype validate` after editing.
+maximum nesting depth, so run `xretype validate` after editing. For the version
+2 document, point the editor at `schemas/automations-v2.schema.json` instead;
+see [Schema version 2](#schema-version-2-snippets-and-palette).
 
 ## Parameters and expressions
 
@@ -267,8 +269,63 @@ script needs an immediate success/failure result.
 Execution errors identify the workflow and one-based action number. They do not
 include resolved text or parameter values.
 
+## Schema version 2: snippets and palette
+
+Version 2 is a superset of version 1. It keeps the same `workflows` and adds
+two optional top-level sections: `snippets` and `palette`. Version 1 files load
+unchanged, and the `automations-v2` schema is committed beside the v1 one:
+
+```yaml
+# yaml-language-server: $schema=./automations-v2.schema.json
+version: 2
+
+palette:
+  title: xretype commands
+  placeholder: Search workflows, snippets, and symbols
+
+workflows:
+  greet:
+    actions:
+      - action: notify
+        body: Hello
+
+snippets:
+  signoff:
+    description: A short closing line.
+    body: "Best regards,\n$1"
+  link:
+    description: A Markdown link with the caret left in the text field.
+    body: "[${1:text}](${2:url})$0"
+```
+
+A snippet has an optional `description` and a required, non-empty `body`.
+Snippet names follow the same rule as workflow and parameter names. The body is
+treated as sensitive: it never appears in the catalog, status, or logs. The
+catalog lists each snippet as `snippet:NAME` carrying only its description.
+
+`palette` carries presentation hints only — an optional `title` and
+`placeholder` — and never workflow or snippet values.
+
+This release ships the version 2 document model, the catalog entries, and the
+migration path. Parsing the TextMate tabstop subset out of `body`
+(numbered tabstops, mirrored fields, defaults, and `$0`) and the interactive
+snippet session that consumes it land with the flagship palette.
+
+### Migrating from version 1
+
+```bash
+xretype migrate --to 2         # print the migrated document
+xretype migrate --to 2 --write # rewrite the file in place
+```
+
+Because version 2 only adds optional sections, migration rewrites the
+top-level `version` marker and leaves every other byte — comments, ordering,
+and spacing — intact. Running it again on a version 2 document prints it
+unchanged.
+
 ## Intentional version 1 limits
 
 Version 1 has no branching, loops, retry policy, concurrency, interpolation,
 output capture, or arbitrary process execution. These limits keep validation,
-ordering, and sensitive-data handling predictable.
+ordering, and sensitive-data handling predictable. Version 2 adds the snippet
+and palette vocabulary above but keeps the same action and execution model.

@@ -21,6 +21,7 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub enum CatalogKind {
     Workflow,
+    Snippet,
     Layout,
     Info,
 }
@@ -29,6 +30,7 @@ impl fmt::Display for CatalogKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Workflow => "workflow",
+            Self::Snippet => "snippet",
             Self::Layout => "layout",
             Self::Info => "info",
         })
@@ -146,6 +148,24 @@ impl Catalog {
                 source: SourceLocation {
                     path: automation_file.clone(),
                     locator: format!("workflows.{name}"),
+                },
+            });
+        }
+
+        for (name, definition) in workflows.snippets() {
+            entries.push(CatalogEntry {
+                id: format!("snippet:{name}"),
+                label: name.to_owned(),
+                kind: CatalogKind::Snippet,
+                // The body may hold sensitive text, so the catalog never
+                // carries it; only the optional description is surfaced.
+                summary: definition
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| "Snippet".to_owned()),
+                source: SourceLocation {
+                    path: automation_file.clone(),
+                    locator: format!("snippets.{name}"),
                 },
             });
         }
@@ -520,6 +540,28 @@ mod tests {
         assert!(output.contains("<redacted>"));
         assert!(!output.contains("parameter-secret"));
         assert!(!output.contains("notification-secret"));
+    }
+
+    #[test]
+    fn snippets_appear_without_exposing_their_body() {
+        let catalog = Catalog::from_sources(
+            WorkflowRegistry::parse(
+                "version: 2\nsnippets:\n  greeting:\n    description: A hello\n    body: \"secret-snippet-body $1\"\n",
+            )
+            .unwrap(),
+            "automations.yml".into(),
+            Vec::new(),
+            "personal.json".into(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(catalog.list(Some(CatalogKind::Snippet)).count(), 1);
+        let entry = catalog.describe("snippet:greeting").unwrap();
+        assert_eq!(entry.label, "greeting");
+        assert_eq!(entry.summary, "A hello");
+        let output = serde_json::to_string(catalog.entries()).unwrap();
+        assert!(!output.contains("secret-snippet-body"));
     }
 
     #[test]

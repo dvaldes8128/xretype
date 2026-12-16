@@ -50,6 +50,8 @@ pub enum Command {
     Explain(ExplainArgs),
     /// Parse and validate the automation file without executing it.
     Validate,
+    /// Migrate the automation file to a newer schema version.
+    Migrate(MigrateArgs),
     /// Print a machine-readable JSON Schema for a configuration file.
     Schema(SchemaArgs),
     /// Inspect the local environment and report what is working.
@@ -113,8 +115,21 @@ pub struct ExplainArgs {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CatalogKindArg {
     Workflow,
+    Snippet,
     Layout,
     Info,
+}
+
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// Target schema version. Only 2 is available.
+    #[arg(long = "to", value_name = "VERSION", default_value_t = 2)]
+    pub to: u32,
+
+    /// Write the migrated document back to the automation file instead of
+    /// printing it to standard output.
+    #[arg(long)]
+    pub write: bool,
 }
 
 #[derive(Debug, Args)]
@@ -429,6 +444,22 @@ mod tests {
     fn workflow_parameters_require_name_value_pairs() {
         assert!(Cli::try_parse_from(["xretype", "run", "demo", "--param", "name=value"]).is_ok());
         assert!(Cli::try_parse_from(["xretype", "run", "demo", "--param", "broken"]).is_err());
+    }
+
+    #[test]
+    fn migrate_defaults_to_version_two_and_prints_unless_write() {
+        let cli = Cli::try_parse_from(["xretype", "migrate"]).unwrap();
+        let Command::Migrate(args) = cli.command else {
+            panic!("expected migrate command");
+        };
+        assert_eq!(args.to, 2);
+        assert!(!args.write);
+
+        let cli = Cli::try_parse_from(["xretype", "migrate", "--to", "2", "--write"]).unwrap();
+        let Command::Migrate(args) = cli.command else {
+            panic!("expected migrate command");
+        };
+        assert!(args.write);
     }
 
     #[test]

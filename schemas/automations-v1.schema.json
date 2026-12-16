@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "WorkflowDocument",
+  "title": "WorkflowDocumentV1",
+  "description": "The version 1 automation document: workflows only.",
   "type": "object",
   "properties": {
     "version": {

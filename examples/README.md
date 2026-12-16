@@ -7,6 +7,7 @@ in `personal_info.json` is fictitious.
 examples/
 ├── config.toml
 ├── automations.yml
+├── automations-v2.yml
 ├── personal_info.json
 └── xremap/
     ├── config.yml
@@ -71,6 +72,20 @@ xretype run show-logic-overlay
 
 Run text-producing workflows only while a safe target field is focused. Replace
 the sample personal information before using it as a real shortcut source.
+
+## Schema version 2
+
+`automations-v2.yml` shows the version 2 document: the same workflows plus
+top-level `snippets` and `palette` metadata. Convert the version 1 file with:
+
+```bash
+xretype migrate --to 2 --write
+xretype validate
+xretype catalog list --kind snippet
+```
+
+See [Workflows](../docs/workflows.md#schema-version-2-snippets-and-palette) for
+the full description.
 
 ## Adapt an existing xremap setup
 

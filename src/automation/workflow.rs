@@ -14,12 +14,52 @@ use crate::{
     visual::{Notification, OverlayOperation, OverlayRequest, OverlayView},
 };
 
+/// The version 1 automation document: workflows only.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WorkflowDocument {
+pub struct WorkflowDocumentV1 {
     pub version: u32,
     #[serde(default)]
     pub workflows: BTreeMap<String, WorkflowDefinition>,
+}
+
+/// The version 2 automation document. It is a superset of version 1: the same
+/// workflows, plus top-level `snippets` and palette metadata. Version 1 files
+/// keep loading unchanged, and `xretype migrate --to 2` only bumps the marker.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowDocumentV2 {
+    pub version: u32,
+    #[serde(default)]
+    pub workflows: BTreeMap<String, WorkflowDefinition>,
+    #[serde(default)]
+    pub snippets: BTreeMap<String, SnippetDefinition>,
+    #[serde(default)]
+    pub palette: PaletteMetadata,
+}
+
+/// A named snippet template. This is the minimal field model the catalog and
+/// palette index need; parsing the TextMate tabstop subset out of `body` is a
+/// separate step owned by the snippet-session work.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnippetDefinition {
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The snippet template text. It is treated as sensitive, so neither the
+    /// catalog nor status ever expose it.
+    pub body: String,
+}
+
+/// Optional presentation metadata for the flagship palette. It never carries
+/// workflow or snippet values, only display hints.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaletteMetadata {
+    /// Heading shown above the palette.
+    pub title: Option<String>,
+    /// Placeholder text for the palette's search field.
+    pub placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -179,13 +219,19 @@ fn default_timeout_expr() -> IntegerExpr {
 
 #[derive(Debug, Clone)]
 pub struct WorkflowRegistry {
+    version: u32,
     workflows: BTreeMap<String, WorkflowDefinition>,
+    snippets: BTreeMap<String, SnippetDefinition>,
+    palette: PaletteMetadata,
 }
 
 impl WorkflowRegistry {
     pub fn empty() -> Self {
         Self {
+            version: 1,
             workflows: BTreeMap::new(),
+            snippets: BTreeMap::new(),
+            palette: PaletteMetadata::default(),
         }
     }
 
@@ -200,23 +246,44 @@ impl WorkflowRegistry {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let document: WorkflowDocument =
-            serde_saphyr::from_str(text).map_err(|error| anyhow::anyhow!("{error}"))?;
-        if document.version != 1 {
-            bail!(
-                "unsupported automation schema version {}; expected 1",
-                document.version
-            );
-        }
-        let registry = Self {
-            workflows: document.workflows,
+        let registry = match detect_version(text)? {
+            1 => {
+                let document: WorkflowDocumentV1 =
+                    serde_saphyr::from_str(text).map_err(|error| anyhow::anyhow!("{error}"))?;
+                Self {
+                    version: 1,
+                    workflows: document.workflows,
+                    snippets: BTreeMap::new(),
+                    palette: PaletteMetadata::default(),
+                }
+            }
+            2 => {
+                let document: WorkflowDocumentV2 =
+                    serde_saphyr::from_str(text).map_err(|error| anyhow::anyhow!("{error}"))?;
+                Self {
+                    version: 2,
+                    workflows: document.workflows,
+                    snippets: document.snippets,
+                    palette: document.palette,
+                }
+            }
+            other => bail!("unsupported automation schema version {other}; expected 1 or 2"),
         };
         registry.validate()?;
         Ok(registry)
     }
 
+    /// The schema version the registry was loaded from.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
     pub fn workflow_count(&self) -> usize {
         self.workflows.len()
+    }
+
+    pub fn snippet_count(&self) -> usize {
+        self.snippets.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &WorkflowDefinition)> {
@@ -225,8 +292,22 @@ impl WorkflowRegistry {
             .map(|(name, definition)| (name.as_str(), definition))
     }
 
+    pub fn snippets(&self) -> impl Iterator<Item = (&str, &SnippetDefinition)> {
+        self.snippets
+            .iter()
+            .map(|(name, definition)| (name.as_str(), definition))
+    }
+
+    pub fn palette(&self) -> &PaletteMetadata {
+        &self.palette
+    }
+
     pub fn get(&self, name: &str) -> Option<&WorkflowDefinition> {
         self.workflows.get(name)
+    }
+
+    pub fn snippet(&self, name: &str) -> Option<&SnippetDefinition> {
+        self.snippets.get(name)
     }
 
     pub fn execute_strings(
@@ -327,6 +408,12 @@ impl WorkflowRegistry {
             }
             for (index, action) in workflow.actions.iter().enumerate() {
                 self.validate_action(name, workflow, index, action)?;
+            }
+        }
+        for (name, snippet) in &self.snippets {
+            validate_name("snippet", name)?;
+            if snippet.body.is_empty() {
+                bail!("snippet '{name}' must have a non-empty body");
             }
         }
         self.validate_cycles()
@@ -699,6 +786,70 @@ fn resolve_scalar(
     }
 }
 
+/// Read only the top-level `version` of an automation document, so the loader
+/// can pick the version-specific document type before decoding the body.
+fn detect_version(text: &str) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        version: u32,
+    }
+    let probe: VersionProbe =
+        serde_saphyr::from_str(text).map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(probe.version)
+}
+
+/// Migrate an automation document to schema version `to`, returning the new
+/// text. Version 2 is a superset of version 1, so the only change is the
+/// top-level `version` marker; all comments, ordering, and formatting are
+/// preserved. Migrating a document already at the target version re-validates
+/// it and returns it unchanged, so the operation is idempotent.
+pub fn migrate_document(text: &str, to: u32) -> Result<String> {
+    if to != 2 {
+        bail!("unsupported target schema version {to}; only version 2 is available");
+    }
+    match detect_version(text)? {
+        2 => {
+            WorkflowRegistry::parse(text).context("document is not a valid version 2 document")?;
+            Ok(text.to_owned())
+        }
+        1 => {
+            let migrated = bump_top_level_version(text, 1, to)?;
+            WorkflowRegistry::parse(&migrated)
+                .context("migrated document failed version 2 validation")?;
+            Ok(migrated)
+        }
+        other => bail!("cannot migrate from unsupported schema version {other}"),
+    }
+}
+
+/// Replace the value of the top-level `version:` key in place, preserving every
+/// other byte including spacing and trailing comments.
+fn bump_top_level_version(text: &str, from: u32, to: u32) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let (content, newline) = match line.strip_suffix('\n') {
+            Some(content) => (content, "\n"),
+            None => (line, ""),
+        };
+        if !replaced && let Some(rest) = content.strip_prefix("version:") {
+            let value = rest.split('#').next().unwrap_or(rest);
+            if value.trim() == from.to_string() {
+                out.push_str("version:");
+                out.push_str(&rest.replacen(&from.to_string(), &to.to_string(), 1));
+                out.push_str(newline);
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if !replaced {
+        bail!("could not find a top-level `version: {from}` line to migrate");
+    }
+    Ok(out)
+}
+
 pub fn default_automation_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from(".config"))
@@ -774,9 +925,47 @@ workflows:
     }
 
     #[test]
-    fn rejects_schema_and_unknown_fields() {
-        assert!(WorkflowRegistry::parse("version: 2\nworkflows: {}").is_err());
+    fn rejects_unknown_fields_and_unsupported_versions() {
+        assert!(WorkflowRegistry::parse("version: 3\nworkflows: {}").is_err());
         assert!(WorkflowRegistry::parse("version: 1\nunknown: true\nworkflows: {}").is_err());
+        assert!(WorkflowRegistry::parse("version: 2\nunknown: true\nworkflows: {}").is_err());
+        // Version 1 never accepted snippets; the field belongs to version 2.
+        assert!(WorkflowRegistry::parse("version: 1\nsnippets:\n  s:\n    body: hi\n").is_err());
+    }
+
+    #[test]
+    fn parses_version_two_with_snippets_and_palette() {
+        let registry = WorkflowRegistry::parse(
+            "version: 2\npalette:\n  title: Commands\nsnippets:\n  greeting:\n    description: A hello\n    body: \"Hello, $1!\"\n",
+        )
+        .unwrap();
+        assert_eq!(registry.version(), 2);
+        assert_eq!(registry.snippet_count(), 1);
+        assert_eq!(registry.palette().title.as_deref(), Some("Commands"));
+        assert_eq!(registry.snippet("greeting").unwrap().body, "Hello, $1!");
+    }
+
+    #[test]
+    fn rejects_invalid_snippets() {
+        assert!(WorkflowRegistry::parse("version: 2\nsnippets:\n  Bad:\n    body: hi\n").is_err());
+        assert!(WorkflowRegistry::parse("version: 2\nsnippets:\n  ok:\n    body: \"\"\n").is_err());
+    }
+
+    #[test]
+    fn migration_bumps_the_version_marker_and_preserves_the_rest() {
+        let source = "version: 1  # schema\nworkflows:\n  w:\n    actions:\n      - action: sleep\n        milliseconds: 1\n";
+        let migrated = super::migrate_document(source, 2).unwrap();
+        assert!(migrated.starts_with("version: 2  # schema\n"));
+        assert!(migrated.contains("action: sleep"));
+        // A valid v2 document.
+        assert_eq!(WorkflowRegistry::parse(&migrated).unwrap().version(), 2);
+        // Migration is idempotent.
+        assert_eq!(super::migrate_document(&migrated, 2).unwrap(), migrated);
+    }
+
+    #[test]
+    fn migration_rejects_unsupported_targets() {
+        assert!(super::migrate_document("version: 1\nworkflows: {}\n", 3).is_err());
     }
 
     #[test]

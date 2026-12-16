@@ -18,25 +18,36 @@ use anyhow::{Context, Result, bail};
 use schemars::Schema;
 use serde_json::{Value, json};
 
-use crate::{automation::WorkflowDocument, config::Config};
+use crate::{
+    automation::{WorkflowDocumentV1, WorkflowDocumentV2},
+    config::Config,
+};
 
 /// The document a schema describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaTarget {
     /// The version 1 `automations.yml` workflow document.
-    Automations,
+    AutomationsV1,
+    /// The version 2 `automations.yml` document with snippets and palette
+    /// metadata beside workflows.
+    AutomationsV2,
     /// The `config.toml` settings document.
     Config,
 }
 
 impl SchemaTarget {
     /// Every target, in the order `schema-generate` writes them.
-    pub const ALL: [SchemaTarget; 2] = [SchemaTarget::Automations, SchemaTarget::Config];
+    pub const ALL: [SchemaTarget; 3] = [
+        SchemaTarget::AutomationsV1,
+        SchemaTarget::AutomationsV2,
+        SchemaTarget::Config,
+    ];
 
     /// File stem under `schemas/`, without the `.schema.json` suffix.
     pub fn file_stem(self) -> &'static str {
         match self {
-            Self::Automations => "automations-v1",
+            Self::AutomationsV1 => "automations-v1",
+            Self::AutomationsV2 => "automations-v2",
             Self::Config => "config",
         }
     }
@@ -44,9 +55,14 @@ impl SchemaTarget {
     /// Build the schema for this target.
     pub fn schema(self) -> Result<Schema> {
         match self {
-            Self::Automations => {
-                let mut schema = schemars::schema_for!(WorkflowDocument);
-                tune_workflow_schema(&mut schema);
+            Self::AutomationsV1 => {
+                let mut schema = schemars::schema_for!(WorkflowDocumentV1);
+                tune_workflow_schema(&mut schema, 1);
+                Ok(schema)
+            }
+            Self::AutomationsV2 => {
+                let mut schema = schemars::schema_for!(WorkflowDocumentV2);
+                tune_workflow_schema(&mut schema, 2);
                 Ok(schema)
             }
             Self::Config => Ok(schemars::schema_for!(Config)),
@@ -66,12 +82,16 @@ impl SchemaTarget {
         Path::new("schemas").join(format!("{}.schema.json", self.file_stem()))
     }
 
-    /// Parse a target name as accepted by `xretype schema`.
+    /// Parse a target name as accepted by `xretype schema`. `automations` keeps
+    /// naming the version 1 document for compatibility.
     pub fn parse(name: &str) -> Result<Self> {
         match name {
-            "automations" => Ok(Self::Automations),
+            "automations" | "automations-v1" => Ok(Self::AutomationsV1),
+            "automations-v2" => Ok(Self::AutomationsV2),
             "config" => Ok(Self::Config),
-            other => bail!("unknown schema '{other}'; expected 'automations' or 'config'"),
+            other => bail!(
+                "unknown schema '{other}'; expected 'automations', 'automations-v2', or 'config'"
+            ),
         }
     }
 }
@@ -88,17 +108,24 @@ const NAME_PATTERN: &str = "^[a-z][a-z0-9_-]*$";
 /// Add the authoring-time rules `schemars` cannot derive from field types and
 /// `deny_unknown_fields` alone. Every rule here has a matching `bail!` in
 /// `automation::workflow`, and `tests` pins the pair together.
-fn tune_workflow_schema(schema: &mut Schema) {
-    // `WorkflowRegistry::parse` rejects any version other than 1 before it
+fn tune_workflow_schema(schema: &mut Schema, version: u32) {
+    // `WorkflowRegistry::parse` pins the document to one version before it
     // reads a single workflow, so a permissive integer here would bless a
     // document the loader refuses.
-    set(schema, "/properties/version", "const", json!(1));
+    set(schema, "/properties/version", "const", json!(version));
 
     // Names are policed by `validate_name`, which `schemars` only sees as
-    // `BTreeMap<String, _>` keys.
+    // `BTreeMap<String, _>` keys. `set` is a no-op where the property is
+    // absent, so the snippet rule simply skips the version 1 schema.
     set(
         schema,
         "/properties/workflows",
+        "propertyNames",
+        json!({ "pattern": NAME_PATTERN }),
+    );
+    set(
+        schema,
+        "/properties/snippets",
         "propertyNames",
         json!({ "pattern": NAME_PATTERN }),
     );
@@ -208,11 +235,18 @@ mod tests {
     use jsonschema::Validator;
 
     /// A schema the loader would reject is worse than no schema: each case
-    /// below must fail on *both* sides, or the pair has drifted apart.
+    /// below must fail on *both* sides, or the pair has drifted apart. The
+    /// document is checked against the schema for its declared `version`, since
+    /// the loader now accepts both, and an unknown version is held to version 1
+    /// (both sides reject it).
     fn assert_agrees(loader_yaml: &str, valid_document: bool) {
         let value: Value =
             serde_saphyr::from_str(loader_yaml).expect("case must be parseable YAML");
-        let schema_value = SchemaTarget::Automations
+        let target = match value.get("version").and_then(Value::as_u64) {
+            Some(2) => SchemaTarget::AutomationsV2,
+            _ => SchemaTarget::AutomationsV1,
+        };
+        let schema_value = target
             .schema()
             .expect("automations schema must build")
             .to_value();
@@ -254,8 +288,23 @@ workflows:
     fn schema_and_loader_agree_on_every_tuned_rule() {
         assert_agrees(VALID, true);
 
-        // `version` is pinned to 1 by `WorkflowRegistry::parse`.
-        assert_agrees("version: 2\nworkflows: {}\n", false);
+        // Version 2 is a superset: the same workflows, plus snippets and
+        // palette metadata.
+        assert_agrees("version: 2\nworkflows: {}\n", true);
+        assert_agrees(
+            "version: 2\npalette:\n  title: Commands\nsnippets:\n  greeting:\n    body: \"hi $1\"\n",
+            true,
+        );
+        // A snippet needs a body, and snippet names follow the same pattern.
+        assert_agrees("version: 2\nsnippets:\n  greeting: {}\n", false);
+        assert_agrees("version: 2\nsnippets:\n  Bad:\n    body: hi\n", false);
+        assert_agrees(
+            "version: 2\nsnippets:\n  s:\n    body: hi\n    typo: 1\n",
+            false,
+        );
+        // Version 1 has no snippets or palette, and version 3 is unknown.
+        assert_agrees("version: 1\nsnippets:\n  s:\n    body: hi\n", false);
+        assert_agrees("version: 3\nworkflows: {}\n", false);
 
         // Both documents carry a field `deny_unknown_fields` refuses.
         assert_agrees("version: 1\nunknown: true\nworkflows: {}\n", false);
@@ -298,7 +347,8 @@ workflows:
     #[test]
     fn checked_in_examples_validate_against_their_schemas() {
         for (target, relative) in [
-            (SchemaTarget::Automations, "examples/automations.yml"),
+            (SchemaTarget::AutomationsV1, "examples/automations.yml"),
+            (SchemaTarget::AutomationsV2, "examples/automations-v2.yml"),
             (SchemaTarget::Config, "examples/config.toml"),
         ] {
             let source =
@@ -306,7 +356,7 @@ workflows:
                     .unwrap_or_else(|error| panic!("could not read {relative}: {error}"));
 
             let document: Value = match target {
-                SchemaTarget::Automations => {
+                SchemaTarget::AutomationsV1 | SchemaTarget::AutomationsV2 => {
                     serde_saphyr::from_str(&source).expect("example YAML must parse")
                 }
                 SchemaTarget::Config => toml::from_str(&source).expect("example TOML must parse"),
@@ -352,7 +402,7 @@ workflows:
     fn tunings_land_where_schemars_emits_them() {
         // If a schemars upgrade renames `$defs` or reshapes `oneOf`, the
         // silent `set()` skips would quietly drop every rule. Fail loudly.
-        let schema = SchemaTarget::Automations
+        let schema = SchemaTarget::AutomationsV1
             .schema()
             .expect("automations schema must build")
             .to_value();
@@ -366,6 +416,22 @@ workflows:
             schema.pointer("/properties/workflows/propertyNames/pattern"),
             Some(&json!(NAME_PATTERN)),
             "workflow name pattern did not land"
+        );
+
+        // The version 2 schema pins version 2 and polices snippet names.
+        let v2 = SchemaTarget::AutomationsV2
+            .schema()
+            .expect("automations v2 schema must build")
+            .to_value();
+        assert_eq!(
+            v2.pointer("/properties/version/const"),
+            Some(&json!(2)),
+            "v2 version pin did not land"
+        );
+        assert_eq!(
+            v2.pointer("/properties/snippets/propertyNames/pattern"),
+            Some(&json!(NAME_PATTERN)),
+            "snippet name pattern did not land"
         );
         assert_eq!(
             schema.pointer("/$defs/WorkflowDefinition/properties/actions/minItems"),
@@ -398,7 +464,18 @@ workflows:
 
     #[test]
     fn unknown_targets_are_rejected() {
-        assert!(SchemaTarget::parse("automations").is_ok());
+        assert!(matches!(
+            SchemaTarget::parse("automations"),
+            Ok(SchemaTarget::AutomationsV1)
+        ));
+        assert!(matches!(
+            SchemaTarget::parse("automations-v1"),
+            Ok(SchemaTarget::AutomationsV1)
+        ));
+        assert!(matches!(
+            SchemaTarget::parse("automations-v2"),
+            Ok(SchemaTarget::AutomationsV2)
+        ));
         assert!(SchemaTarget::parse("config").is_ok());
         assert!(SchemaTarget::parse("personal-info").is_err());
         assert!(SchemaTarget::parse("").is_err());
