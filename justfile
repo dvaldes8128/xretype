@@ -7,6 +7,10 @@ set tempdir := "/tmp"
 default:
     @just --list
 
+# Run a safe, self-contained feature demo against an isolated fixture.
+demo:
+    bash scripts/demo.sh
+
 # Build the debug binaries.
 build:
     cargo build
